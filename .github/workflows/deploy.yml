@@ -22,31 +22,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Setup Pages
         id: pages
         uses: actions/configure-pages@v6
 
       - name: Typecheck & Lint
-        run: npm run typecheck && npm run lint
+        run: pnpm typecheck && pnpm lint
 
       - name: Test & coverage
-        run: npm run test:coverage
+        run: pnpm test:coverage
 
       - name: Build
         env:
           VITE_BASE: ${{ steps.pages.outputs.base_path }}/
           VITE_SITE_URL: ${{ steps.pages.outputs.base_url }}
           VITE_GOATCOUNTER_URL: ${{ vars.GOATCOUNTER_URL }}
-        run: npm run build
+        run: pnpm build
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5

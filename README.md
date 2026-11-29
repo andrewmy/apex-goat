@@ -33,23 +33,25 @@ Supports both **Keyboard** and **Controller** with automatic HUD glyph switching
 
 ## Development
 
+Requires [Node.js](https://nodejs.org/) 22+ and [pnpm](https://pnpm.io/installation).
+
 ```bash
-npm install
-npm run dev
+pnpm install
+pnpm dev
 ```
 
 Play: http://localhost:5173/
 
 ## Scripts
 
-| Command                | Description                                         |
-| ---------------------- | --------------------------------------------------- |
-| `npm run dev`          | Start local Vite dev server on port 5173            |
-| `npm run build`        | Typecheck and build production bundle to `dist/`    |
-| `npm run preview`      | Preview the production build locally                |
-| `npm run typecheck`    | Run TypeScript type checking without emitting files |
-| `npm run lint`         | Run Oxlint (with type-aware rules) across the repo  |
-| `npm run lint:fix`     | Run Oxlint with automatic fixes                     |
-| `npm run format`       | Format files with Oxfmt                             |
-| `npm run format:check` | Check formatting with Oxfmt                         |
-| `npm run check`        | Run typecheck, lint, format check, and build        |
+| Command             | Description                                         |
+| ------------------- | --------------------------------------------------- |
+| `pnpm dev`          | Start local Vite dev server on port 5173            |
+| `pnpm build`        | Typecheck and build production bundle to `dist/`    |
+| `pnpm preview`      | Preview the production build locally                |
+| `pnpm typecheck`    | Run TypeScript type checking without emitting files |
+| `pnpm lint`         | Run Oxlint (with type-aware rules) across the repo  |
+| `pnpm lint:fix`     | Run Oxlint with automatic fixes                     |
+| `pnpm format`       | Format files with Oxfmt                             |
+| `pnpm format:check` | Check formatting with Oxfmt                         |
+| `pnpm check`        | Run typecheck, lint, format check, tests, and build |
