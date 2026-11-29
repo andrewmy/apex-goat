@@ -12,7 +12,10 @@
     "lint:fix": "oxlint --fix",
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
-    "check": "npm run typecheck && npm run lint && npm run format:check && npm run build"
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run test:coverage && npm run build"
   },
   "dependencies": {
     "three": "^0.187.0",
@@ -21,10 +24,13 @@
   "devDependencies": {
     "@types/node": "^26.6.10",
     "@types/three": "^0.187.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "happy-dom": "^21.0.4",
     "oxfmt": "^0.80.0",
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2008",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8"
+    "vite": "^8.3.8",
+    "vitest": "^5.1.2"
   }
 }

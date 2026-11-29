@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GoatPhysicsSnapshot, SurfaceType } from '../types';
-import { AlpineCourse } from '../world/AlpineCourse';
+import { CourseCollision } from '../world/AlpineCourse';
 import { GoatRig, LegJoints } from './GoatRig';
 
 export interface HoofStepEvent {
@@ -24,7 +24,7 @@ interface LegRuntime {
  */
 export class QuadrupedIK {
   private readonly rig: GoatRig;
-  private readonly course: AlpineCourse;
+  private readonly course: Pick<CourseCollision, 'bvh' | 'getSurfaceForFace'>;
   private readonly legStates: LegRuntime[];
 
   private readonly _ray = new THREE.Ray();
@@ -37,7 +37,7 @@ export class QuadrupedIK {
   private readonly _quat = new THREE.Quaternion();
   private readonly _invBodyMat = new THREE.Matrix4();
 
-  constructor(rig: GoatRig, course: AlpineCourse) {
+  constructor(rig: GoatRig, course: Pick<CourseCollision, 'bvh' | 'getSurfaceForFace'>) {
     this.rig = rig;
     this.course = course;
 

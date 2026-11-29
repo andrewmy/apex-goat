@@ -17,5 +17,5 @@
     "browser": true,
     "es2022": true
   },
-  "ignorePatterns": ["dist/**"]
+  "ignorePatterns": ["dist/**", "coverage/**"]
 }

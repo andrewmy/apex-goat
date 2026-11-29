@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GoatPhysicsSnapshot, InputState, SurfaceType } from '../types';
-import { AlpineCourse } from '../world/AlpineCourse';
+import { CourseCollision } from '../world/AlpineCourse';
 import { getSurfaceConfig } from './SurfaceMaterials';
 
 export interface LandingEvent {
@@ -106,9 +106,9 @@ export class GoatController {
   private readonly _yawAxis = new THREE.Vector3();
   private recentCrouchTimer = 0;
 
-  private readonly course: AlpineCourse;
+  private readonly course: CourseCollision;
 
-  constructor(course: AlpineCourse) {
+  constructor(course: CourseCollision) {
     this.course = course;
     this.resetTo(course.startPosition, course.startForward);
   }

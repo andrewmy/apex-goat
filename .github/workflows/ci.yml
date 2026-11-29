@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Typecheck, Lint, Format & Build
+    name: Typecheck, Lint, Format, Test & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -38,6 +38,9 @@ jobs:
 
       - name: Check formatting
         run: npm run format:check
+
+      - name: Test & coverage
+        run: npm run test:coverage
 
       - name: Build
         run: npm run build

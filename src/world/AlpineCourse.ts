@@ -47,6 +47,21 @@ interface SectionPoint {
   wallSide: -1 | 1;
 }
 
+export interface CourseCollision {
+  readonly bvh: MeshBVH;
+  readonly startPosition: THREE.Vector3;
+  readonly startForward: THREE.Vector3;
+  findNearestSample(pos: THREE.Vector3): {
+    sample: CourseSplineSample;
+    horizDistSq: number;
+  };
+  getSurfaceForFace(faceIndex: number): SurfaceType;
+}
+
+export interface AlpineCourseOptions {
+  createRockTexture?: () => THREE.Texture | null;
+}
+
 /**
  * Builds "The Goat Spire" — a continuous ~1,200m alpine cliff descent with:
  *   - Generous, carveable cliff ledges (9m–21m wide) + subtle natural outer safety lip
@@ -55,7 +70,7 @@ interface SectionPoint {
  *   - Towering inner limestone walls with clean 62° banked wall-run skirts
  *   - Sheer 600m valley drop-off beside the ledge for intense alpine vertigo
  */
-export class AlpineCourse {
+export class AlpineCourse implements CourseCollision {
   public readonly collisionMesh: THREE.Mesh;
   public readonly bvh: MeshBVH;
   public readonly faceSurfaces: Uint8Array;
@@ -77,7 +92,7 @@ export class AlpineCourse {
   private beaconMat!: THREE.MeshStandardMaterial;
   private finishBeaconMat!: THREE.MeshStandardMaterial;
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, options?: AlpineCourseOptions) {
     // Control points with GENUINELY STEEP alpine inclines (y = 650m -> -115m: 765m vertical plunge!)
     // plus sharp, punchy ~70m asymmetric pump rollers & a massive 260m Scree Chute!
     const control: SectionPoint[] = [
@@ -316,7 +331,9 @@ export class AlpineCourse {
     this.bvh = new MeshBVH(geometry, { maxLeafTris: 8 });
     (geometry as THREE.BufferGeometry & { boundsTree?: MeshBVH }).boundsTree = this.bvh;
 
-    const rockTexture = this.createProceduralRockTexture();
+    const rockTexture = options?.createRockTexture
+      ? options.createRockTexture()
+      : this.createProceduralRockTexture();
     const material = new THREE.MeshStandardMaterial({
       vertexColors: true,
       map: rockTexture,
@@ -688,12 +705,14 @@ export class AlpineCourse {
     };
   }
 
-  private createProceduralRockTexture(): THREE.CanvasTexture {
+  private createProceduralRockTexture(): THREE.CanvasTexture | null {
+    if (typeof document === 'undefined') return null;
     const size = 256;
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
-    const ctx = canvas.getContext('2d')!;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
     const img = ctx.createImageData(size, size);
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
