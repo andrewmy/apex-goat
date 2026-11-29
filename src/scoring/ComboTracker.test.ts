@@ -39,11 +39,19 @@ describe('ComboTracker', () => {
     const snap = tracker.getSnapshot();
     expect(snap.activePoints).toBe(1250);
     expect(snap.multiplier).toBe(5);
-    expect(tracker.maxMultiplier).toBe(5);
     expect(snap.timeRemainingFrac).toBe(1);
     expect(snap.recentTricks).toEqual(['SLOPE PUMP', 'FRONTFLIP', 'APEX BLEAT', 'HEADBUTT RAM']);
     expect(snap.lastEvent).toBe('step');
     expect(snap.eventAge).toBe(0);
+  });
+
+  it('ignores zero, negative, or NaN basePoints so the combo never gets stuck at 0%', () => {
+    const tracker = new ComboTracker();
+    expect(tracker.addTrick('BAD ZERO', 0)).toBe(0);
+    expect(tracker.addTrick('BAD NEG', -100)).toBe(0);
+    expect(tracker.addTrick('BAD NAN', Number.NaN)).toBe(0);
+    expect(tracker.getSnapshot().multiplier).toBe(0);
+    expect(tracker.finalizeRun()).toEqual({ totalScore: 0, isNewBestStyle: false });
   });
 
   it('pauses decay while holdDecay is true and auto-banks when timer expires', () => {
@@ -113,7 +121,6 @@ describe('ComboTracker', () => {
     // Reset clears run score but retains personal best style
     tracker.reset();
     expect(tracker.totalScore).toBe(0);
-    expect(tracker.maxMultiplier).toBe(0);
     expect(tracker.bestStyle).toBe(1200);
 
     // Lower score does not overwrite bestStyle

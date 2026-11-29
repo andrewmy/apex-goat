@@ -2,23 +2,27 @@ import { BUILD_STAMP } from 'virtual:build-info';
 
 /**
  * Tiny corner build marker (`YmdHis`) + live reload indicator.
- * Shows the exact running build number and lights up into a clickable reload button
- * whenever a newer build is detected on the dev server.
+ * Display-only while running the latest build (prevents accidental mobile thumb-tap reloads);
+ * becomes clickable once a newer dev-server build is detected.
  */
 export class BuildBadge {
-  private readonly badgeEl: HTMLButtonElement;
+  private readonly badgeEl: HTMLButtonElement | null;
   private readonly loadedStamp: string;
   private updateDetected = false;
   private pollHandle: number | null = null;
 
+  private readonly onClickBound = (): void => {
+    if (!this.updateDetected) return;
+    window.location.reload();
+  };
+
   constructor() {
     this.loadedStamp = BUILD_STAMP;
-    this.badgeEl = document.getElementById('build-badge') as HTMLButtonElement;
-    this.renderIdle();
+    this.badgeEl = document.getElementById('build-badge') as HTMLButtonElement | null;
+    if (!this.badgeEl) return;
 
-    this.badgeEl.addEventListener('click', () => {
-      window.location.reload();
-    });
+    this.renderIdle();
+    this.badgeEl.addEventListener('click', this.onClickBound);
 
     if (import.meta.hot) {
       import.meta.hot.on('goat:update', (payload: { stamp?: string }) => {
@@ -34,13 +38,14 @@ export class BuildBadge {
   }
 
   private renderIdle(): void {
+    if (!this.badgeEl) return;
     this.badgeEl.classList.remove('needs-reload');
     this.badgeEl.textContent = `b${this.loadedStamp}`;
-    this.badgeEl.title = `Build ${this.loadedStamp} (click to reload)`;
+    this.badgeEl.title = `Build ${this.loadedStamp}`;
   }
 
   private markOutdated(nextStamp: string): void {
-    if (this.updateDetected) return;
+    if (this.updateDetected || !this.badgeEl) return;
     this.updateDetected = true;
     this.badgeEl.classList.add('needs-reload');
     this.badgeEl.textContent = `↻ RELOAD · b${nextStamp}`;
@@ -64,6 +69,8 @@ export class BuildBadge {
   public dispose(): void {
     if (this.pollHandle !== null) {
       window.clearInterval(this.pollHandle);
+      this.pollHandle = null;
     }
+    this.badgeEl?.removeEventListener('click', this.onClickBound);
   }
 }

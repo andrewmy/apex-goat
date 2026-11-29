@@ -18,13 +18,22 @@ export interface TouchFrameState {
   pauseJustPressed: boolean;
 }
 
-/** Detect phone/tablet touch environment (coarse pointer or multi-touch screen) */
+/** Shared CSS-aligned compact viewport check (phones + coarse-pointer tablets) */
+export function isCompactViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia('(max-width: 820px), (pointer: coarse)').matches;
+  }
+  return window.innerWidth <= 820;
+}
+
+/** Detect touch-primary phone/tablet without misclassifying Windows touchscreen laptops */
 export function isTouchCapableDevice(): boolean {
   if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia !== 'function') return false;
   return (
     window.matchMedia('(pointer: coarse)').matches ||
-    window.matchMedia('(hover: none)').matches ||
-    navigator.maxTouchPoints > 0
+    (window.matchMedia('(hover: none)').matches && (navigator.maxTouchPoints ?? 0) > 0)
   );
 }
 
@@ -40,7 +49,7 @@ export function isTouchCapableDevice(): boolean {
  */
 export class TouchControls {
   public readonly isTouchDevice: boolean;
-  private hasReceivedTouch = false;
+  private touchActiveThisFrame = false;
 
   // Floating stick state
   private stickPointerId: number | null = null;
@@ -95,6 +104,17 @@ export class TouchControls {
 
   private lastAirborneVisual = false;
   private lastWallKickVisual = false;
+  private lastPumpReady = false;
+  private lastPumpSurge = false;
+  private lastBleatReady = false;
+
+  private readonly onBlurBound = (): void => {
+    this.resetAllPointers();
+  };
+
+  private readonly onVisibilityChangeBound = (): void => {
+    if (document.hidden) this.resetAllPointers();
+  };
 
   constructor() {
     this.isTouchDevice = isTouchCapableDevice();
@@ -105,14 +125,17 @@ export class TouchControls {
     this.bindTapButton(this.bleatBtnEl, 'bleat');
     this.bindUtilityButtons();
 
-    window.addEventListener('blur', () => this.resetAllPointers());
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) this.resetAllPointers();
-    });
+    window.addEventListener('blur', this.onBlurBound);
+    document.addEventListener('visibilitychange', this.onVisibilityChangeBound);
+  }
+
+  public dispose(): void {
+    window.removeEventListener('blur', this.onBlurBound);
+    document.removeEventListener('visibilitychange', this.onVisibilityChangeBound);
   }
 
   private markTouchUsed(): void {
-    this.hasReceivedTouch = true;
+    this.touchActiveThisFrame = true;
     document.body.classList.add('touch-active');
   }
 
@@ -330,6 +353,10 @@ export class TouchControls {
     this.leapBtnEl?.classList.remove('pressed');
     this.ramBtnEl?.classList.remove('pressed');
     this.bleatBtnEl?.classList.remove('pressed');
+    this.utilPauseEl?.classList.remove('pressed');
+    this.utilRestartEl?.classList.remove('pressed');
+    this.utilCpEl?.classList.remove('pressed');
+    this.utilCamEl?.classList.remove('pressed');
   }
 
   public setVisible(visible: boolean): void {
@@ -367,7 +394,7 @@ export class TouchControls {
     }
 
     const anyTouchUsed =
-      this.hasReceivedTouch ||
+      this.touchActiveThisFrame ||
       this.stickPointerId !== null ||
       this.pumpHeld ||
       this.leapHeld ||
@@ -397,7 +424,8 @@ export class TouchControls {
       pauseJustPressed: this.pending.pause,
     };
 
-    // Consume edge-triggered actions
+    // Consume edge-triggered actions and per-frame touch edge
+    this.touchActiveThisFrame = false;
     this.pending.jumpPressed = false;
     this.pending.jumpReleased = false;
     this.pending.headbutt = false;
@@ -420,7 +448,6 @@ export class TouchControls {
 
     if (airborne !== this.lastAirborneVisual) {
       this.lastAirborneVisual = airborne;
-      this.rootEl.classList.toggle('airborne', airborne);
       if (this.stickUpEl) this.stickUpEl.textContent = airborne ? 'FLIP↑' : '▲';
       if (this.stickDownEl) this.stickDownEl.textContent = airborne ? 'BACK↓' : 'BRK';
       if (this.stickCapEl) this.stickCapEl.textContent = airborne ? 'STEER + FLIP' : 'CARVE STICK';
@@ -431,11 +458,22 @@ export class TouchControls {
     if (wallKickReady !== this.lastWallKickVisual) {
       this.lastWallKickVisual = wallKickReady;
       if (this.leapLblEl) this.leapLblEl.textContent = wallKickReady ? 'KICK' : 'LEAP';
+      this.leapBtnEl?.classList.toggle('ready', wallKickReady);
     }
 
-    this.pumpBtnEl?.classList.toggle('ready', snap.pumpReady && !snap.pumpingNow);
-    this.pumpBtnEl?.classList.toggle('surge', snap.pumpingNow || snap.pumpBoostFlash > 0.25);
-    this.leapBtnEl?.classList.toggle('ready', wallKickReady);
-    this.bleatBtnEl?.classList.toggle('ready', snap.apexBleatReady);
+    const pumpReady = snap.pumpReady && !snap.pumpingNow;
+    if (pumpReady !== this.lastPumpReady) {
+      this.lastPumpReady = pumpReady;
+      this.pumpBtnEl?.classList.toggle('ready', pumpReady);
+    }
+    const pumpSurge = snap.pumpingNow || snap.pumpBoostFlash > 0.25;
+    if (pumpSurge !== this.lastPumpSurge) {
+      this.lastPumpSurge = pumpSurge;
+      this.pumpBtnEl?.classList.toggle('surge', pumpSurge);
+    }
+    if (snap.apexBleatReady !== this.lastBleatReady) {
+      this.lastBleatReady = snap.apexBleatReady;
+      this.bleatBtnEl?.classList.toggle('ready', snap.apexBleatReady);
+    }
   }
 }

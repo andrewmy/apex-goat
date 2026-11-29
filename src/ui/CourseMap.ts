@@ -1,16 +1,10 @@
 import * as THREE from 'three';
 import { HerdProgressDot } from '../ghosts/GhostHerd';
-import { SurfaceType } from '../types';
-import { AlpineCourse } from '../world/AlpineCourse';
+import { isCompactViewport } from '../input/TouchControls';
+import { getSurfaceConfig } from '../physics/SurfaceMaterials';
+import { AlpineCourse, NearestSampleResult } from '../world/AlpineCourse';
 
 const MAP_STORAGE_KEY = 'apex-goat-map-visible-v1';
-
-const SURFACE_COLORS: Record<SurfaceType, string> = {
-  [SurfaceType.Granite]: '#e2dcd0',
-  [SurfaceType.Scree]: '#ffbe6b',
-  [SurfaceType.Snow]: '#7ce4ff',
-  [SurfaceType.Turf]: '#6ef09c',
-};
 
 /**
  * Unified alpine navigation widget:
@@ -59,6 +53,8 @@ export class CourseMap {
 
   private visible: boolean;
   private accum = 0.05; // Draw immediately on first frame
+  private coneGrad: CanvasGradient | null = null;
+  private nearestOut?: NearestSampleResult;
 
   constructor(course: AlpineCourse, isMobileDefault: boolean) {
     this.course = course;
@@ -117,7 +113,7 @@ export class CourseMap {
   }
 
   private loadInitialVisibility(isMobileDefault: boolean): boolean {
-    const compact = isMobileDefault || window.innerWidth <= 820;
+    const compact = isMobileDefault || isCompactViewport();
     try {
       const saved = window.localStorage.getItem(MAP_STORAGE_KEY);
       if (saved === '1') return true;
@@ -126,10 +122,6 @@ export class CourseMap {
       // Ignore storage failures
     }
     return !compact;
-  }
-
-  public isVisible(): boolean {
-    return this.visible;
   }
 
   public setVisible(next: boolean, persist = true): void {
@@ -276,7 +268,7 @@ export class CourseMap {
         continue;
       }
 
-      ctx.strokeStyle = SURFACE_COLORS[a.surface] ?? '#e2dcd0';
+      ctx.strokeStyle = getSurfaceConfig(a.surface).colorHex;
       ctx.beginPath();
       ctx.moveTo(ax, ay);
       ctx.lineTo(bx, by);
@@ -421,7 +413,7 @@ export class CourseMap {
         continue;
       }
 
-      ctx.strokeStyle = SURFACE_COLORS[a.surface] ?? '#e2dcd0';
+      ctx.strokeStyle = getSurfaceConfig(a.surface).colorHex;
       ctx.beginPath();
       ctx.moveTo(ax, ay);
       ctx.lineTo(bx, by);
@@ -429,17 +421,19 @@ export class CourseMap {
     }
 
     if (detailed) {
+      const startAltM = Math.round(2110 + this.course.startPosition.y);
+      const finishAltM = Math.round(2110 + this.course.getSampleAt(this.course.finishT).position.y);
       ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
       ctx.shadowBlur = 3;
       ctx.font = '700 8px Inter, -apple-system, sans-serif';
       ctx.fillStyle = 'rgba(240, 248, 255, 0.85)';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.fillText('2760m', padX, 1);
+      ctx.fillText(`${startAltM}m`, padX, 1);
       ctx.textAlign = 'right';
       ctx.textBaseline = 'bottom';
       ctx.fillStyle = '#6effb4';
-      ctx.fillText('1995m', width - padX, height - 1);
+      ctx.fillText(`${finishAltM}m`, width - padX, height - 1);
     }
     ctx.shadowBlur = 0;
   }
@@ -456,16 +450,19 @@ export class CourseMap {
     if (this.accum < 0.04) return; // 25 Hz throttle
     this.accum = 0;
 
-    const isCompactViewport = window.innerWidth <= 820;
+    const compact = isCompactViewport();
+    const drawDesktop = this.visible && !compact && Boolean(this.topCtx && this.elevCtx);
+    const drawMobile = compact && Boolean(this.mobileElevCtx);
+    if (!drawDesktop && !drawMobile) return;
 
-    // Resolve PB ghost spline t once if active
     let pbT: number | null = null;
     if (pbPos) {
-      pbT = this.course.findNearestSample(pbPos).sample.t;
+      const nearest = this.course.findNearestSample(pbPos, this.nearestOut);
+      this.nearestOut = nearest;
+      pbT = nearest.sample.t;
     }
 
-    // Desktop / expanded map card (Top-Down + Detailed Elevation)
-    if (this.visible && !isCompactViewport && this.topCtx && this.elevCtx) {
+    if (drawDesktop && this.topCtx && this.elevCtx) {
       this.drawTopDownDynamic(this.topCtx, playerPos, playerFwd, herdDots, pbPos);
       this.drawElevationDynamic(
         this.elevCtx,
@@ -481,8 +478,7 @@ export class CourseMap {
       );
     }
 
-    // Slim mobile elevation strip (only when compact viewport is active)
-    if (isCompactViewport && this.mobileElevCtx) {
+    if (drawMobile && this.mobileElevCtx) {
       this.drawElevationDynamic(
         this.mobileElevCtx,
         this.mobileElevStatic,
@@ -544,10 +540,13 @@ export class CourseMap {
     ctx.save();
     ctx.translate(px, py);
     ctx.rotate(headingAngle);
-    const coneGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, 17);
-    coneGrad.addColorStop(0, 'rgba(71, 255, 156, 0.55)');
-    coneGrad.addColorStop(1, 'rgba(71, 255, 156, 0)');
-    ctx.fillStyle = coneGrad;
+    if (!this.coneGrad) {
+      const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 17);
+      g.addColorStop(0, 'rgba(71, 255, 156, 0.55)');
+      g.addColorStop(1, 'rgba(71, 255, 156, 0)');
+      this.coneGrad = g;
+    }
+    ctx.fillStyle = this.coneGrad;
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.arc(0, 0, 17, -0.45, 0.45);

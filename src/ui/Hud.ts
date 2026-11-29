@@ -1,5 +1,11 @@
-import { GamepadLayout, GoatPhysicsSnapshot, InputDevice, SurfaceType } from '../types';
+import { CameraMode } from '../camera/GoatCamera';
+import { isCompactViewport } from '../input/TouchControls';
+import { getSurfaceConfig } from '../physics/SurfaceMaterials';
 import { ComboSnapshot } from '../scoring/ComboTracker';
+import { GamepadLayout, GoatPhysicsSnapshot, InputDevice, SurfaceType } from '../types';
+import { HazardFlavor } from '../world/AlpineHazard';
+import { MEDAL_TARGETS, SplitEvent } from '../world/Checkpoints';
+import { ScenePreset } from '../world/WeatherPresets';
 
 interface PadGlyphs {
   label: string;
@@ -43,11 +49,6 @@ const PAD_GLYPHS: Record<GamepadLayout, PadGlyphs> = {
     pause: 'OPTIONS',
   },
 };
-import { getSurfaceConfig } from '../physics/SurfaceMaterials';
-import { CameraMode } from '../camera/GoatCamera';
-import { SplitEvent } from '../world/Checkpoints';
-import { ScenePreset } from '../world/WeatherPresets';
-import { HazardFlavor } from '../world/AlpineHazard';
 
 export function formatTime(sec: number): string {
   const clamped = Math.max(0, sec);
@@ -141,14 +142,29 @@ export class Hud {
   private audioMuted = false;
   private controlsHelpVisible = false;
   private currentScenePreset: ScenePreset | null = null;
+  private lastTimerText = '';
+  private lastCpText = '';
+  private lastAltText = '';
   private lastDropText = '';
   private lastHazardPillText = '';
   private lastHazardWarnSub = '';
   private lastHazardVisible = false;
+  private lastHazardActive = false;
+  private lastHazardCooling = false;
 
   private lastSpeedText = '';
   private lastSlopeText = '';
   private lastSurface: SurfaceType | null = null;
+  private lastSurge = false;
+  private lastRedline = false;
+  private lastSpeedArcOffset = '';
+  private lastNeedleTransform = '';
+  private lastPumpArcOffset = '';
+  private lastSpeedVigOpacity = '';
+  private lastWipeoutTransform = '';
+  private lastComboVisible = false;
+  private lastComboStateKey = '';
+  private lastComboBarTransform = '';
   private currentCamMode: CameraMode = 'chase';
   private lastFpsDisplay = 0;
   private activeDevice: InputDevice | null = null;
@@ -221,17 +237,17 @@ export class Hud {
       this.finishPbEl.textContent = formatted;
     }
     if (this.nextMedalEl) {
-      if (pbSec === null || pbSec > 46) {
-        this.nextMedalEl.textContent = 'BRONZE 00:46.00';
+      if (pbSec === null || pbSec > MEDAL_TARGETS.bronze) {
+        this.nextMedalEl.textContent = `BRONZE ${formatTime(MEDAL_TARGETS.bronze)}`;
         this.nextMedalEl.style.color = '#f0a675';
-      } else if (pbSec > 38) {
-        this.nextMedalEl.textContent = 'SILVER 00:38.00';
+      } else if (pbSec > MEDAL_TARGETS.silver) {
+        this.nextMedalEl.textContent = `SILVER ${formatTime(MEDAL_TARGETS.silver)}`;
         this.nextMedalEl.style.color = '#d8e3f0';
-      } else if (pbSec > 32) {
-        this.nextMedalEl.textContent = 'GOLD 00:32.00';
+      } else if (pbSec > MEDAL_TARGETS.gold) {
+        this.nextMedalEl.textContent = `GOLD ${formatTime(MEDAL_TARGETS.gold)}`;
         this.nextMedalEl.style.color = '#ffd447';
       } else {
-        this.nextMedalEl.textContent = '★ GOLD 00:32.00';
+        this.nextMedalEl.textContent = `★ GOLD ${formatTime(MEDAL_TARGETS.gold)}`;
         this.nextMedalEl.style.color = '#47ff9c';
       }
     }
@@ -305,13 +321,18 @@ export class Hud {
         : 'SPACE / R to recover';
     this.wipeoutTitleEl.textContent = title;
     this.wipeoutSubEl.textContent = `${reason} · ${skipHint}`;
-    this.wipeoutBarFillEl.style.width = '100%';
+    this.wipeoutBarFillEl.style.transform = 'scaleX(1.00)';
+    this.lastWipeoutTransform = 'scaleX(1.00)';
     this.wipeoutToastEl.classList.add('visible');
   }
 
   public updateWipeoutProgress(remainingFrac: number): void {
     const clamped = Math.max(0, Math.min(1, remainingFrac));
-    this.wipeoutBarFillEl.style.width = `${Math.round(clamped * 100)}%`;
+    const transform = `scaleX(${clamped.toFixed(2)})`;
+    if (transform !== this.lastWipeoutTransform) {
+      this.lastWipeoutTransform = transform;
+      this.wipeoutBarFillEl.style.transform = transform;
+    }
   }
 
   public hideWipeout(): void {
@@ -369,13 +390,17 @@ export class Hud {
       if (this.mobileHazardBtnEl) this.mobileHazardBtnEl.textContent = mobileText;
     }
 
-    if (this.hazardPillEl) {
-      this.hazardPillEl.classList.toggle('active', active);
-      this.hazardPillEl.classList.toggle('cooldown', cooling);
-    }
-    if (this.mobileHazardBtnEl) {
-      this.mobileHazardBtnEl.classList.toggle('active', active);
-      this.mobileHazardBtnEl.classList.toggle('cooldown', cooling);
+    if (active !== this.lastHazardActive || cooling !== this.lastHazardCooling) {
+      this.lastHazardActive = active;
+      this.lastHazardCooling = cooling;
+      if (this.hazardPillEl) {
+        this.hazardPillEl.classList.toggle('active', active);
+        this.hazardPillEl.classList.toggle('cooldown', cooling);
+      }
+      if (this.mobileHazardBtnEl) {
+        this.mobileHazardBtnEl.classList.toggle('active', active);
+        this.mobileHazardBtnEl.classList.toggle('cooldown', cooling);
+      }
     }
   }
 
@@ -403,7 +428,7 @@ export class Hud {
     }, durationMs);
   }
 
-  public onSplit(ev: SplitEvent, isNewPb: boolean): void {
+  public onSplit(ev: SplitEvent): void {
     let deltaText = '';
     if (ev.deltaVsPb !== null) {
       const sign = ev.deltaVsPb <= 0 ? '-' : '+';
@@ -415,20 +440,11 @@ export class Hud {
       this.deltaEl.className = 'split-delta delta-fast';
     }
 
-    if (ev.isFinish) {
-      const pbTag = isNewPb ? ' · NEW PERSONAL BEST!' : '';
-      this.showBanner(
-        `${ev.medal ?? 'FINISHED'} · ${formatTime(ev.splitTime)}`,
-        `PRESS R TO RACE YOUR GHOST${pbTag}`,
-        5000,
-      );
-    } else {
-      this.showBanner(
-        ev.checkpoint.name,
-        deltaText ? `${deltaText} VS PB` : formatTime(ev.splitTime),
-        1400,
-      );
-    }
+    this.showBanner(
+      ev.checkpoint.name,
+      deltaText ? `${deltaText} VS PB` : formatTime(ev.splitTime),
+      1400,
+    );
   }
 
   public clearSplitDelta(): void {
@@ -468,6 +484,11 @@ export class Hud {
     this.activeDevice = device;
 
     if (device === 'touch') {
+      this.controlsHintBodyEl.innerHTML = `
+        <div><strong>Stick</strong> Carve &amp; Brake · <strong>↑/↓ Air</strong> Flips</div>
+        <div><strong>PUMP</strong> Slope-Pump / Dive · <strong>Slide ↔</strong> 360 Spins</div>
+        <div><strong>LEAP</strong> Jump / Wall-Kick · <strong>RAM</strong> Charge · <strong>BLEAT</strong> Taunt</div>
+      `;
       if (this.startTipsEl) {
         this.startTipsEl.innerHTML = `
           <div><strong>Floating Stick:</strong> Drag left/right to carve; drag up/down mid-air for <strong>Flips</strong>.</div>
@@ -491,7 +512,7 @@ export class Hud {
     } else if (device === 'gamepad') {
       this.controlsHintBodyEl.innerHTML = `
         <div><kbd>${g.accel}</kbd>/<kbd>${g.brake}</kbd> Sprint &amp; Brake · <kbd>L-STICK</kbd> Carve · <kbd>${g.jump}</kbd> Leap</div>
-        <div><kbd>${g.pump}</kbd>/<kbd>${g.back}</kbd> Pump / Dive · <kbd>${g.ram}</kbd> Ram · <kbd>↑</kbd> Bleat · <kbd>L3</kbd> Snap</div>
+        <div><kbd>${g.pump}</kbd>/<kbd>${g.back}</kbd> Pump / Dive · <kbd>${g.ram}</kbd> Ram · <kbd>↑</kbd> Bleat · <kbd>↓</kbd> Slide · <kbd>L3</kbd> Snap</div>
         <div><kbd>${g.restart}</kbd> Restart · <kbd>${g.cp}</kbd> CP · <kbd>${g.cam}</kbd> Cam · <kbd>${g.pause}</kbd> Pause</div>
       `;
       if (this.startTipsEl) {
@@ -554,16 +575,28 @@ export class Hud {
     snap: GoatPhysicsSnapshot,
     dropMeters: number,
     fps?: number,
+    dt = 1 / 60,
   ): void {
     if (fps !== undefined && fps !== this.lastFpsDisplay) {
       this.lastFpsDisplay = fps;
       this.renderCamLabel(fps);
     }
-    this.timerEl.textContent = formatTime(runTime);
-    this.cpEl.textContent = `CP ${cpIndex}/${cpTotal}`;
-    // Dramatic alpine altitude readout (start ~2450m above sea level)
-    const altM = Math.round(2110 + snap.position.y);
-    this.altEl.textContent = `ALT ${altM}m`;
+    const timerStr = formatTime(runTime);
+    if (timerStr !== this.lastTimerText) {
+      this.lastTimerText = timerStr;
+      this.timerEl.textContent = timerStr;
+    }
+    const cpStr = `CP ${cpIndex}/${cpTotal}`;
+    if (cpStr !== this.lastCpText) {
+      this.lastCpText = cpStr;
+      this.cpEl.textContent = cpStr;
+    }
+    // Alpine altitude readout (summit start ~2760m above sea level)
+    const altStr = `ALT ${Math.round(2110 + snap.position.y)}m`;
+    if (altStr !== this.lastAltText) {
+      this.lastAltText = altStr;
+      this.altEl.textContent = altStr;
+    }
     const dropStr = `DROP ${dropMeters}m`;
     if (dropStr !== this.lastDropText) {
       this.lastDropText = dropStr;
@@ -642,40 +675,56 @@ export class Hud {
 
     const isSurge = snap.pumpingNow || snap.pumpBoostFlash > 0.25;
     const isRedline = kmh >= 130 && !snap.pumpingNow;
+    const compactMobile = isCompactViewport();
 
-    if (this.mSpeedPillEl) {
-      this.mSpeedPillEl.classList.toggle('surge', isSurge);
-      this.mSpeedPillEl.classList.toggle('redline', isRedline);
-    }
-
-    // Skip expensive SVG arc/filter mutations when desktop dial is hidden on compact/mobile viewports
-    const compactMobile = window.innerWidth <= 820 || isTouch;
-    if (!compactMobile) {
-      // Smooth needle & sweeping circular arcs for silky motorsport feel
-      const rawKmh = snap.speed * 3.6;
-      this.smoothedKmh += (rawKmh - this.smoothedKmh) * 0.25;
-      const speedFrac = Math.max(0, Math.min(1, this.smoothedKmh / this.maxDialKmh));
-      this.speedArcEl.style.strokeDashoffset = (this.speedArcLen * (1 - speedFrac)).toFixed(2);
-      const needleDeg = -130 + speedFrac * 260;
-      this.needleEl.setAttribute('transform', `rotate(${needleDeg.toFixed(1)} 90 90)`);
-
-      // Inner concentric Pump / Charge ring
-      const pumpFrac = Math.max(
-        0,
-        Math.min(1, Math.max(snap.jumpCharge, snap.pumpBoostFlash, snap.crouchAmount * 0.55)),
-      );
-      this.pumpArcEl.style.strokeDashoffset = (this.pumpArcLen * (1 - pumpFrac)).toFixed(2);
-
-      // Dynamic bezel glow on Slope-Pump surge or high-speed redline (> 130 km/h)
+    if (isSurge !== this.lastSurge || isRedline !== this.lastRedline) {
+      this.lastSurge = isSurge;
+      this.lastRedline = isRedline;
+      if (this.mSpeedPillEl) {
+        this.mSpeedPillEl.classList.toggle('surge', isSurge);
+        this.mSpeedPillEl.classList.toggle('redline', isRedline);
+      }
       this.speedoWrapEl.classList.toggle('surge', isSurge);
       this.speedoWrapEl.classList.toggle('redline', isRedline);
     }
 
+    // Skip SVG arc mutations when desktop dial is hidden by CSS on compact/coarse viewports
+    if (!compactMobile) {
+      const rawKmh = snap.speed * 3.6;
+      const alpha = 1 - Math.exp(-16 * Math.max(0.001, dt));
+      this.smoothedKmh += (rawKmh - this.smoothedKmh) * alpha;
+      if (Math.abs(this.smoothedKmh - rawKmh) < 0.05) this.smoothedKmh = rawKmh;
+
+      const speedFrac = Math.max(0, Math.min(1, this.smoothedKmh / this.maxDialKmh));
+      const speedOffset = (this.speedArcLen * (1 - speedFrac)).toFixed(2);
+      if (speedOffset !== this.lastSpeedArcOffset) {
+        this.lastSpeedArcOffset = speedOffset;
+        this.speedArcEl.style.strokeDashoffset = speedOffset;
+      }
+      const needleTransform = `rotate(${(-130 + speedFrac * 260).toFixed(1)} 90 90)`;
+      if (needleTransform !== this.lastNeedleTransform) {
+        this.lastNeedleTransform = needleTransform;
+        this.needleEl.setAttribute('transform', needleTransform);
+      }
+
+      const pumpFrac = Math.max(
+        0,
+        Math.min(1, Math.max(snap.jumpCharge, snap.pumpBoostFlash, snap.crouchAmount * 0.55)),
+      );
+      const pumpOffset = (this.pumpArcLen * (1 - pumpFrac)).toFixed(2);
+      if (pumpOffset !== this.lastPumpArcOffset) {
+        this.lastPumpArcOffset = pumpOffset;
+        this.pumpArcEl.style.strokeDashoffset = pumpOffset;
+      }
+    }
+
     // Speed rush vignette above 75 km/h
     const speedRush = Math.max(0, Math.min(1, (kmh - 70) / 70));
-    this.speedVigEl.style.opacity = String(
-      Math.min(1, speedRush * 0.85 + snap.pumpBoostFlash * 0.45),
-    );
+    const vigOpacity = Math.min(1, speedRush * 0.85 + snap.pumpBoostFlash * 0.45).toFixed(3);
+    if (vigOpacity !== this.lastSpeedVigOpacity) {
+      this.lastSpeedVigOpacity = vigOpacity;
+      this.speedVigEl.style.opacity = vigOpacity;
+    }
   }
 
   public updateCombo(combo: ComboSnapshot): void {
@@ -684,8 +733,23 @@ export class Hud {
     const isActive = combo.multiplier > 0;
     const visible = isActive || combo.totalScore > 0 || showBankFlash || showBustFlash;
 
-    this.comboWrapEl.classList.toggle('visible', visible);
+    if (visible !== this.lastComboVisible) {
+      this.lastComboVisible = visible;
+      this.comboWrapEl.classList.toggle('visible', visible);
+    }
     if (!visible) return;
+
+    const mode = isActive ? 'A' : showBankFlash ? 'B' : showBustFlash ? 'X' : 'I';
+    const barFrac = isActive ? combo.timeRemainingFrac : showBankFlash ? 1 : 0;
+    const barTransform = `scaleX(${Math.max(0, Math.min(1, barFrac)).toFixed(2)})`;
+    if (barTransform !== this.lastComboBarTransform) {
+      this.lastComboBarTransform = barTransform;
+      this.comboBarFillEl.style.transform = barTransform;
+    }
+
+    const stateKey = `${mode}|${combo.multiplier}|${combo.activePoints}|${combo.totalScore}|${combo.bestStyle}|${combo.lastBankedAmount}|${combo.recentTricks.length}`;
+    if (stateKey === this.lastComboStateKey) return;
+    this.lastComboStateKey = stateKey;
 
     this.comboPillEl.classList.toggle('banked', showBankFlash && !isActive);
     this.comboPillEl.classList.toggle('busted', showBustFlash && !isActive);
@@ -695,25 +759,21 @@ export class Hud {
       this.comboMultEl.style.color = combo.multiplier >= 4 ? '#47ff9c' : '#ffd447';
       this.comboPtsEl.textContent = `+${(combo.activePoints * combo.multiplier).toLocaleString()}`;
       this.comboChainEl.textContent = combo.recentTricks.join(' → ');
-      this.comboBarFillEl.style.width = `${Math.round(combo.timeRemainingFrac * 100)}%`;
     } else if (showBankFlash) {
       this.comboMultEl.textContent = 'BANKED';
       this.comboMultEl.style.color = '#47ff9c';
       this.comboPtsEl.textContent = `+${combo.lastBankedAmount.toLocaleString()}`;
       this.comboChainEl.textContent = 'CLEAN CHAIN!';
-      this.comboBarFillEl.style.width = '100%';
     } else if (showBustFlash) {
       this.comboMultEl.textContent = 'BUSTED';
       this.comboMultEl.style.color = '#ff6b6b';
       this.comboPtsEl.textContent = 'COMBO LOST';
       this.comboChainEl.textContent = 'WIPEOUT BROKE THE CHAIN';
-      this.comboBarFillEl.style.width = '0%';
     } else {
       this.comboMultEl.textContent = 'STYLE';
       this.comboMultEl.style.color = '#74f0ff';
       this.comboPtsEl.textContent = combo.totalScore.toLocaleString();
       this.comboChainEl.textContent = '';
-      this.comboBarFillEl.style.width = '0%';
     }
 
     this.comboTotalEl.textContent =

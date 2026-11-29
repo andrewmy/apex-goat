@@ -3,18 +3,56 @@ import { GoatPhysicsSnapshot, SurfaceType } from '../types';
 import { CourseCollision } from '../world/AlpineCourse';
 import { GoatRig, LegJoints } from './GoatRig';
 
+export const GAIT_PHASE_OFFSETS: readonly [number, number, number, number] = [
+  0.0, 0.22, 0.52, 0.74,
+];
+
+const _basisRight = new THREE.Vector3();
+const _basisOrthoUp = new THREE.Vector3();
+const _basisNegFwd = new THREE.Vector3();
+const _basisMat = new THREE.Matrix4();
+
+/**
+ * Zero-GC orthonormal orientation quaternion from forward (-Z) and up (+Y) vectors.
+ * Safely handles collinear or zero inputs without producing NaN.
+ */
+export function orientFromForwardUp(
+  forward: THREE.Vector3,
+  up: THREE.Vector3,
+  outQuat: THREE.Quaternion,
+): THREE.Quaternion {
+  _basisNegFwd.copy(forward);
+  if (_basisNegFwd.lengthSq() < 1e-6) {
+    _basisNegFwd.set(0, 0, -1);
+  } else {
+    _basisNegFwd.normalize();
+  }
+
+  _basisRight.crossVectors(_basisNegFwd, up);
+  if (_basisRight.lengthSq() < 1e-6) {
+    // Fallback axis perpendicular to forward when forward and up are collinear
+    const altX = Math.abs(_basisNegFwd.x) < 0.9 ? 1 : 0;
+    const altZ = altX === 0 ? 1 : 0;
+    _basisOrthoUp.set(altX, 0, altZ);
+    _basisRight.crossVectors(_basisNegFwd, _basisOrthoUp);
+  }
+  _basisRight.normalize();
+  _basisOrthoUp.crossVectors(_basisRight, _basisNegFwd).normalize();
+  _basisNegFwd.negate();
+
+  _basisMat.makeBasis(_basisRight, _basisOrthoUp, _basisNegFwd);
+  return outQuat.setFromRotationMatrix(_basisMat);
+}
+
 export interface HoofStepEvent {
   position: THREE.Vector3;
   surface: SurfaceType;
   intensity: number;
-  isFront: boolean;
 }
 
 interface LegRuntime {
   phaseOffset: number;
   wasSwing: boolean;
-  plantedWorld: THREE.Vector3;
-  hasPlanted: boolean;
 }
 
 /**
@@ -32,22 +70,20 @@ export class QuadrupedIK {
   private readonly _targetWorld = new THREE.Vector3();
   private readonly _targetLocal = new THREE.Vector3();
   private readonly _down = new THREE.Vector3();
-  private readonly _right = new THREE.Vector3();
-  private readonly _rotMat = new THREE.Matrix4();
-  private readonly _quat = new THREE.Quaternion();
   private readonly _invBodyMat = new THREE.Matrix4();
+  private readonly _stepEvent: HoofStepEvent = {
+    position: new THREE.Vector3(),
+    surface: SurfaceType.Granite,
+    intensity: 0.5,
+  };
 
   constructor(rig: GoatRig, course: Pick<CourseCollision, 'bvh' | 'getSurfaceForFace'>) {
     this.rig = rig;
     this.course = course;
 
-    // Rotary gallop / alpine bound phase offsets (FL, FR, BL, BR)
-    const offsets = [0.0, 0.22, 0.52, 0.74];
-    this.legStates = offsets.map((phaseOffset) => ({
+    this.legStates = GAIT_PHASE_OFFSETS.map((phaseOffset) => ({
       phaseOffset,
       wasSwing: false,
-      plantedWorld: new THREE.Vector3(),
-      hasPlanted: false,
     }));
   }
 
@@ -59,14 +95,7 @@ export class QuadrupedIK {
     // 1. Place rig root at interpolated physics position (feet level = pos - 0.84m)
     const feetOffset = 0.84;
     this.rig.root.position.copy(snap.position).addScaledVector(snap.up, -feetOffset);
-
-    // Orient root using physics basis (forward = -Z, up = +Y, right = +X)
-    this._right.crossVectors(snap.forward, snap.up).normalize();
-    const orthoUp = new THREE.Vector3().crossVectors(this._right, snap.forward).normalize();
-
-    this._rotMat.makeBasis(this._right, orthoUp, snap.forward.clone().negate());
-    this._quat.setFromRotationMatrix(this._rotMat);
-    this.rig.root.quaternion.copy(this._quat);
+    orientFromForwardUp(snap.forward, snap.up, this.rig.root.quaternion);
 
     // 2. Dynamic body suspension (crouch compression, gallop bounce, steer/wall-run lean)
     const speedNorm = THREE.MathUtils.clamp(snap.speed / 38, 0, 1);
@@ -158,7 +187,6 @@ export class QuadrupedIK {
         this._targetLocal.set(leg.hipLocalOffset.x, tuck, leg.hipLocalOffset.z + reach);
         this.solveTwoBoneLeg(leg, this._targetLocal);
         st.wasSwing = true;
-        st.hasPlanted = false;
         continue;
       }
 
@@ -182,19 +210,11 @@ export class QuadrupedIK {
         if (isSwing) {
           const arc = Math.sin(swingProgress * Math.PI) * liftHeight;
           this._targetWorld.addScaledVector(snap.up, arc);
-        } else if (st.wasSwing) {
-          // Foot just planted! Fire hoof-clack audio & pebble spray!
-          st.plantedWorld.copy(hit.point);
-          st.hasPlanted = true;
-          if (snap.speed > 1.8) {
-            const hitSurface = this.course.getSurfaceForFace(hit.faceIndex ?? -1);
-            onHoofStep?.({
-              position: hit.point.clone(),
-              surface: hitSurface,
-              intensity: THREE.MathUtils.clamp(0.28 + speedNorm * 0.85, 0.25, 1.0),
-              isFront: leg.isFront,
-            });
-          }
+        } else if (st.wasSwing && snap.speed > 1.8 && onHoofStep) {
+          this._stepEvent.position.copy(hit.point);
+          this._stepEvent.surface = this.course.getSurfaceForFace(hit.faceIndex ?? -1);
+          this._stepEvent.intensity = THREE.MathUtils.clamp(0.28 + speedNorm * 0.85, 0.25, 1.0);
+          onHoofStep(this._stepEvent);
         }
       } else {
         // Fallback under hip if hovering off a razor ledge edge

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GoatPhysicsSnapshot, InputState, SurfaceType } from '../types';
-import { CourseCollision } from '../world/AlpineCourse';
+import { CourseCollision, NearestSampleResult } from '../world/AlpineCourse';
 import { getSurfaceConfig } from './SurfaceMaterials';
 
 export interface LandingEvent {
@@ -58,7 +58,6 @@ export class GoatController {
   public crouchAmount = 0;
   public jumpCharge = 0;
   public pumpBoostFlash = 0;
-  public lastPumpGainKmh = 0;
   public steerAngle = 0;
   public airTime = 0;
   public gaitPhase = 0;
@@ -88,8 +87,10 @@ export class GoatController {
 
   private readonly bodyRadius = 0.56;
   private readonly capsuleHalfHeight = 0.28;
+  private readonly sphereOffsetsY: readonly [number, number] = [-0.28, 0.28];
+  private readonly sideSigns: readonly [-1, 1] = [-1, 1];
 
-  // Scratch vectors (zero GC allocations per tick)
+  // Scratch vectors & collision accumulators (zero GC allocations per tick)
   private readonly _box = new THREE.Box3();
   private readonly _triClosest = new THREE.Vector3();
   private readonly _delta = new THREE.Vector3();
@@ -104,6 +105,22 @@ export class GoatController {
   private readonly _tmpB = new THREE.Vector3();
   private readonly _preImpactVel = new THREE.Vector3();
   private readonly _yawAxis = new THREE.Vector3();
+  private readonly _floorNormalSum = new THREE.Vector3();
+  private readonly _wallNormalSum = new THREE.Vector3();
+  private readonly _firstContactNormal = new THREE.Vector3();
+  private _nearestOut?: NearestSampleResult;
+  private _scSphereOy = 0;
+  private _scFoundGround = false;
+  private _scBestGroundDot = -1;
+  private _scBestSurface: SurfaceType = SurfaceType.Turf;
+  private _scFoundWall = false;
+  private _scHasFirstContact = false;
+  private _scPinchedInCrevice = false;
+  private readonly _shapecastCallbacks = {
+    intersectsBounds: (box: THREE.Box3) => box.intersectsBox(this._box),
+    intersectsTriangle: (tri: THREE.Triangle, faceIndex: number) =>
+      this.resolveTriangleContact(tri, faceIndex),
+  };
   private recentCrouchTimer = 0;
 
   private readonly course: CourseCollision;
@@ -132,7 +149,6 @@ export class GoatController {
     this.crouchAmount = 0;
     this.jumpCharge = 0;
     this.pumpBoostFlash = 0;
-    this.lastPumpGainKmh = 0;
     this.steerAngle = 0;
     this.airTime = 0;
     this.gaitPhase = 0;
@@ -140,6 +156,10 @@ export class GoatController {
     this.wallCoyoteTimer = 0;
     this.jumpBufferTimer = 0;
     this.justJumpedTimer = 0;
+    this.recentCrouchTimer = 0;
+    this.exposureHeight = 0;
+    this.exposureTick = 0;
+    this.surface = SurfaceType.Turf;
     this.bailedOut = false;
     this.outOfBounds = false;
     this.bailTimer = 0;
@@ -167,9 +187,15 @@ export class GoatController {
    * or a HERD TAUNT when bleating close to rival goats!
    */
   public triggerBleat(startledHerdCount: number): 'apex-air' | 'herd-taunt' | 'normal' {
+    if (this.bailedOut || this.finishedMode) return 'normal';
     this.bleatAnim = 1.0;
 
-    if (!this.grounded && this.airTime >= 0.22 && this.apexBleatCooldown <= 0) {
+    if (
+      !this.grounded &&
+      this.airTime >= 0.22 &&
+      this.velocity.y > -8 &&
+      this.apexBleatCooldown <= 0
+    ) {
       this.apexBleatCooldown = 1.4;
       this.velocity.addScaledVector(this.forward, 4.4);
       this.pumpBoostFlash = Math.max(this.pumpBoostFlash, 0.9);
@@ -335,224 +361,28 @@ export class GoatController {
     }
 
     if (this.grounded) {
-      this._slopeForward.copy(this.forward).projectOnPlane(this.groundNormal);
-      if (this._slopeForward.lengthSq() > 0.0001) {
-        this._slopeForward.normalize();
-      } else {
-        this._slopeForward.copy(this.forward);
-      }
-      this._right.crossVectors(this._slopeForward, this.groundNormal).normalize();
-
-      // Determine if the goat is climbing UPHILL vs plunging DOWNHILL
-      const forwardPitch = this._slopeForward.y; // > 0 uphill, < 0 downhill
-      const isSteep = this.slopeDeg > 24;
-
-      // Gravity along slope
-      const gravity = 30.0;
-      this._gravSlope.set(0, -gravity, 0).projectOnPlane(this.groundNormal);
-
-      // ACTIVE GROUND SLOPE-PUMPING vs GOAT CLIMBING TRACTION:
-      // Holding SHIFT while plunging down any steep face (>= 15°) compresses into the slope,
-      // multiplying gravity pull (Tiny Wings / Steep half-pipe feel!) for an unmistakable surge!
-      const isDownhillPumpFace = forwardPitch < -0.14 && this.slopeDeg >= 15;
-      this.pumpReady = isDownhillPumpFace && !this.crouching;
-
-      let gravScale = surfCfg.downhillSlideBoost;
-      if (isDownhillPumpFace && this.crouching) {
-        gravScale *= 1.98;
-        this.activeGroundPump = Math.min(1, this.activeGroundPump + dt * 5.0);
-        // Subtle extra downhill slingshot thrust while tucked on steep faces!
-        this.velocity.addScaledVector(this._slopeForward, 7.5 * dt);
-      } else {
-        this.activeGroundPump = Math.max(0, this.activeGroundPump - dt * 4.5);
-        if (
-          (this.surface === SurfaceType.Granite || this.surface === SurfaceType.Turf) &&
-          isSteep
-        ) {
-          const climbingEffort = Math.max(0, input.throttle) * 0.65 + (this.crouching ? 0.45 : 0);
-          if (forwardPitch >= -0.08) {
-            gravScale *= Math.max(0.18, 1.0 - climbingEffort * 0.82);
-          }
-        }
-      }
-
-      this.velocity.addScaledVector(this._gravSlope, gravScale * dt);
-
-      // Active hoof propulsion (sprint / climb / brake)
-      const maxSprintSpeed = this.crouching ? 31.0 : 27.5;
-      const forwardSpeed = this.velocity.dot(this._slopeForward);
-
-      if (input.throttle > 0.01) {
-        const sprintHeadroom = Math.max(0.22, 1 - Math.max(0, forwardSpeed) / maxSprintSpeed);
-        // Extra climbing torque when scrambling up steep rock faces!
-        const climbBonus = forwardPitch > 0.15 ? 1.38 : 1.0;
-        const accel = 30.0 * surfCfg.accelMul * climbBonus * (0.35 + 0.65 * sprintHeadroom);
-        this.velocity.addScaledVector(this._slopeForward, input.throttle * accel * dt);
-      } else if (input.throttle < -0.01) {
-        const brake = 34.0 * (0.6 + 0.4 * surfCfg.lateralGrip);
-        this.velocity.addScaledVector(this._slopeForward, input.throttle * brake * dt);
-        if (forwardSpeed > 0 && this.velocity.dot(this._slopeForward) < 0) {
-          this.velocity.addScaledVector(this._slopeForward, -this.velocity.dot(this._slopeForward));
-        }
-      }
-
-      // Lateral split-hoof grip (boosted on steep rock so traversing walls feels planted!)
-      const lateralSpeed = this.velocity.dot(this._right);
-      const steepSideGripBonus = isSteep && this.surface === SurfaceType.Granite ? 1.45 : 1.0;
-      const gripStrength = (this.crouching ? 13.0 : 8.8) * surfCfg.lateralGrip * steepSideGripBonus;
-      const lateralDamp = Math.min(1, gripStrength * dt);
-      this.velocity.addScaledVector(this._right, -lateralSpeed * lateralDamp);
-
-      // Aero + rolling hoof drag
-      const dragCoeff = surfCfg.drag * (this.crouching ? 0.55 : 1.0);
-      const aeroDrag = 0.0038 * speed * (this.crouching ? 0.58 : 1.0);
-      this.velocity.multiplyScalar(Math.max(0, 1 - (dragCoeff + aeroDrag) * dt));
-
-      // Gentle normal adhesion while crouching on steep slopes
-      const stickForce = this.crouching ? 18.0 : 9.0;
-      this.velocity.addScaledVector(this.groundNormal, -stickForce * dt);
+      this.stepGround(dt, input, surfCfg, speed);
     } else if (this.wallRunning) {
-      // DEDICATED WALL-RUN STATE (> 72° sheer limestone wall while moving fast!)
-      // Reduced gravity + clean forward glide along the wall tangent + ready for Wall-Kick!
-      this.velocity.y -= 13.5 * dt; // half gravity while hooves claw along the sheer wall!
-      if (this.velocity.y < -6.5) this.velocity.y = -6.5;
-
-      // Project forward along the wall
+      this.activeGroundPump = Math.max(0, this.activeGroundPump - dt * 5.0);
+      this.pumpReady = false;
+      this.velocity.y = Math.max(-6.5, this.velocity.y - 13.5 * dt);
       this._tmpA.copy(this.forward).projectOnPlane(this.wallNormal).normalize();
       if (input.throttle > 0.01) {
         this.velocity.addScaledVector(this._tmpA, 14.0 * dt);
       }
-      // Gently hug wall so you glide cleanly along it
       this.velocity.addScaledVector(this.wallNormal, -6.0 * dt);
       this.airTime = Math.min(this.airTime, 0.25);
     } else {
-      // AIRBORNE: crisp alpine gravity (hold SHIFT/R1 to Aerial Tuck / Fast-Dive!)
-      this.activeGroundPump = Math.max(0, this.activeGroundPump - dt * 5.0);
-      this.pumpReady = this.airTime > 0.16 && this.velocity.y < 1.5 && !this.crouching;
-      const airGravity = this.crouching ? 52.0 : 31.5;
-      this.velocity.y -= airGravity * dt;
-      this.airTime += dt;
-
-      // MID-AIR FLIPS & 360 SPINS (decoupled from lateral air-steering!):
-      // Flips on Left Stick Y / Right Stick Y / Arrow Up-Down (Elasto Mania pitch feel!);
-      // 360 Spins on Right Stick X / Arrow Left-Right (flight heading stays rock-steady!).
-      if (this.airTime > 0.12) {
-        const tuckSpinMul = this.crouching ? 1.2 : 1.0;
-        if (Math.abs(input.airPitch) > 0.22) {
-          const targetFlipVel = input.airPitch * 7.6 * tuckSpinMul;
-          this.flipVel += (targetFlipVel - this.flipVel) * Math.min(1, dt * 14);
-        } else {
-          this.flipVel *= Math.max(0, 1 - dt * 8);
-          const nearestUpright = Math.round(this.flipAngle / (Math.PI * 2)) * (Math.PI * 2);
-          const err = nearestUpright - this.flipAngle;
-          if (Math.abs(err) < 1.15) {
-            this.flipAngle += err * Math.min(1, dt * 7.5);
-          }
-        }
-
-        if (Math.abs(input.airSpin) > 0.22) {
-          const targetSpinVel = -input.airSpin * 8.6 * tuckSpinMul;
-          this.spinVel += (targetSpinVel - this.spinVel) * Math.min(1, dt * 13);
-        } else {
-          this.spinVel *= Math.max(0, 1 - dt * 8);
-          const nearestSpin = Math.round(this.spinAngle / (Math.PI * 2)) * (Math.PI * 2);
-          const errS = nearestSpin - this.spinAngle;
-          if (Math.abs(errS) < 1.15) {
-            this.spinAngle += errS * Math.min(1, dt * 7.5);
-          }
-        }
-
-        this.flipAngle += this.flipVel * dt;
-        this.spinAngle += this.spinVel * dt;
-      }
-
-      // TRUE MID-AIR LATERAL "BODY ENGLISH" AIR-STEERING + forward air trim!
-      // Lets Left Stick / A-D genuinely guide your landing trajectory onto ledges & snow bowls!
-      this._tmpA.copy(this.forward).setY(0);
-      if (this._tmpA.lengthSq() > 0.001) {
-        this._tmpA.normalize();
-        this._right.crossVectors(this._tmpA, WORLD_UP).normalize();
-        this.velocity.addScaledVector(this._tmpA, input.throttle * 5.2 * dt);
-        if (Math.abs(input.steer) > 0.05) {
-          // Lateral air-drift control (gentle enough to feel grounded, strong enough to save lines!)
-          this.velocity.addScaledVector(this._right, input.steer * 12.5 * dt);
-        }
-      }
-      this.velocity.multiplyScalar(Math.max(0, 1 - 0.04 * dt));
+      this.stepAir(dt, input);
     }
 
     // Coyote windows for ledges & wall-kicks
-    if (this.grounded) {
-      this.coyoteTimer = 0.13;
-    } else {
-      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
-    }
-    if (this.wallRunning) {
-      this.wallCoyoteTimer = 0.16;
-    } else {
-      this.wallCoyoteTimer = Math.max(0, this.wallCoyoteTimer - dt);
-    }
+    this.coyoteTimer = this.grounded ? 0.13 : Math.max(0, this.coyoteTimer - dt);
+    this.wallCoyoteTimer = this.wallRunning ? 0.16 : Math.max(0, this.wallCoyoteTimer - dt);
 
     // Execute Athletic Goat Jump OR Repeatable Steep-Cliff Wall-Kick!
     if (this.jumpBufferTimer > 0 && (this.coyoteTimer > 0 || this.wallCoyoteTimer > 0)) {
-      const steepWallKick = this.grounded && this.slopeDeg >= 40 && this.velocity.length() >= 6.0;
-      const isWallKick = (!this.grounded && this.wallCoyoteTimer > 0) || steepWallKick;
-      const chargeBonus = 1.0 + this.jumpCharge * 0.22;
-
-      if (isWallKick) {
-        // Wall-Kick: agile push UP + AWAY from the steep rock wall + forward speed boost!
-        const kickNormal = steepWallKick ? this.groundNormal : this.wallNormal;
-        this._tmpA
-          .copy(WORLD_UP)
-          .multiplyScalar(0.68)
-          .addScaledVector(kickNormal, 0.38)
-          .normalize();
-        const vn = this.velocity.dot(this._tmpA);
-        if (vn < 0) {
-          this.velocity.addScaledVector(this._tmpA, -vn);
-        }
-        if (this.velocity.y > 4.5) {
-          this.velocity.y = 4.5;
-        }
-        this.velocity.addScaledVector(this._tmpA, 10.6 * chargeBonus);
-        this.velocity.addScaledVector(this.forward, 3.8);
-        this.wallRunning = false;
-        this.wallCoyoteTimer = 0;
-        this.coyoteTimer = 0;
-      } else {
-        // Grounded athletic mountain-goat leap (~1.55m regular, ~2.3m crouched charge)
-        const jumpPower = 9.8 * surfCfg.jumpMul * chargeBonus;
-        this._tmpA
-          .copy(WORLD_UP)
-          .multiplyScalar(0.78)
-          .addScaledVector(this.groundNormal, 0.22)
-          .normalize();
-
-        const vn = this.velocity.dot(this._tmpA);
-        if (vn < 0) {
-          this.velocity.addScaledVector(this._tmpA, -vn);
-        }
-        // Cap pre-existing upward hill momentum so jumping uphill doesn't double-launch to the moon!
-        if (this.velocity.y > 4.5) {
-          this.velocity.y = 4.5;
-        }
-        this.velocity.addScaledVector(this._tmpA, jumpPower);
-        this.velocity.addScaledVector(this.forward, 1.8 * chargeBonus);
-        this.coyoteTimer = 0;
-      }
-
-      const usedCharge = this.jumpCharge;
-      this.grounded = false;
-      this.jumpBufferTimer = 0;
-      this.justJumpedTimer = 0.15;
-      this.jumpCharge = 0;
-
-      callbacks?.onJump?.({
-        position: this.position.clone(),
-        charge: usedCharge,
-        surface: this.surface,
-        wallKick: isWallKick,
-      });
+      this.executeJump(surfCfg.jumpMul, callbacks?.onJump);
     }
 
     // Cap terminal velocity at 52 m/s (187 km/h!)
@@ -572,127 +402,12 @@ export class GoatController {
 
     // LANDING, TRICK STOMP EVALUATION & JUICY SLOPE-PUMPING SURGE!
     if (!wasGrounded && this.grounded && prevAirTime > 0.1) {
-      const impactNormalSpeed = Math.max(0, -this._preImpactVel.dot(this.groundNormal));
-      const verticalFallSpeed = Math.max(0, -this._preImpactVel.y);
-      const landSurf = getSurfaceConfig(this.surface);
-      const pumpInputActive = this.crouching || this.recentCrouchTimer > 0;
-
-      // Evaluate Mid-Air Flip & Spin completion!
-      const twoPi = Math.PI * 2;
-      const nearestFlipMultiple = Math.round(this.flipAngle / twoPi) * twoPi;
-      const flipUprightErr = Math.abs(this.flipAngle - nearestFlipMultiple); // 0 = perfectly upright, π = upside-down
-      const attemptedFlip = Math.abs(this.flipAngle) > 1.35; // > 77° pitch commitment
-      const completedFlips = Math.floor((Math.abs(this.flipAngle) + 0.95) / twoPi);
-      const completedSpins = Math.floor((Math.abs(this.spinAngle) + 1.05) / twoPi);
-      const trickBail = attemptedFlip && flipUprightErr > 1.38; // landed > 79° off-upright -> face-plant!
-
-      let trickLabel: string | null = null;
-      let trickBoostKmh = 0;
-      const trickCount = trickBail ? 0 : completedFlips + completedSpins;
-
-      if (!trickBail && trickCount > 0) {
-        const flipDir = this.flipAngle > 0 ? 'FRONTFLIP' : 'BACKFLIP';
-        const flipStr =
-          completedFlips >= 2
-            ? `${completedFlips === 2 ? 'DOUBLE' : `${completedFlips}×`} ${flipDir}`
-            : completedFlips === 1
-              ? flipDir
-              : '';
-        const spinStr = completedSpins > 0 ? `${completedSpins * 360}` : '';
-
-        if (flipStr && spinStr) {
-          trickLabel = `${flipStr} ${spinStr}!`;
-        } else if (flipStr) {
-          trickLabel = `${flipStr}!`;
-        } else {
-          trickLabel = `${spinStr} SPIN!`;
-        }
-      }
-
-      // Reset air rotation cleanly on touchdown
-      this.flipAngle = 0;
-      this.spinAngle = 0;
-      this.flipVel = 0;
-      this.spinVel = 0;
-
-      // Bail out on upside-down trick face-plant OR extreme vertical splat onto flat ground
-      if (trickBail || (impactNormalSpeed > 36 && !pumpInputActive && this.slopeDeg < 16)) {
-        this.triggerBailout(false);
-        callbacks?.onLand?.({
-          position: this.position.clone(),
-          impactSpeed: impactNormalSpeed,
-          surface: this.surface,
-          pumped: false,
-          pumpGainKmh: 0,
-          bailed: true,
-          trickBail,
-          trickLabel: null,
-          trickBoostKmh: 0,
-          trickCount: 0,
-        });
-      } else {
-        const downhillDir = this._tmpB.set(0, -1, 0).projectOnPlane(this.groundNormal);
-        this._slopeForward.copy(this.forward).projectOnPlane(this.groundNormal);
-        if (this._slopeForward.lengthSq() > 0.001) {
-          this._slopeForward.normalize();
-        } else {
-          this._slopeForward.copy(this.forward);
-        }
-
-        // Apply Trick Stomp Boost on clean flip/spin landing!
-        if (trickCount > 0) {
-          const stompBoost = Math.min(13.5, 5.2 + (trickCount - 1) * 3.8);
-          this.velocity.addScaledVector(this._slopeForward, stompBoost);
-          trickBoostKmh = Math.round(stompBoost * 3.6);
-          this.pumpBoostFlash = 1.0;
-        }
-
-        let pumped = false;
-        let pumpGainKmh = 0;
-
-        if (downhillDir.lengthSq() > 0.015) {
-          downhillDir.normalize();
-          const goingDownhill =
-            this._slopeForward.y < -0.1 || downhillDir.dot(this._slopeForward) > 0.15;
-          if (goingDownhill && this.slopeDeg >= 8) {
-            const slopeFactor = THREE.MathUtils.clamp(this.slopeDeg / 28, 0.55, 1.55);
-            const energy = Math.max(verticalFallSpeed, impactNormalSpeed);
-            const pumpEfficiency = pumpInputActive ? 0.92 : 0.34;
-            const boost = Math.min(
-              18.0,
-              energy * pumpEfficiency * slopeFactor * landSurf.landingRetention,
-            );
-            this._tmpA
-              .copy(this._slopeForward)
-              .multiplyScalar(0.75)
-              .addScaledVector(downhillDir, 0.25)
-              .normalize();
-            this.velocity.addScaledVector(this._tmpA, boost);
-            if (pumpInputActive && boost > 2.2) {
-              pumped = true;
-              pumpGainKmh = Math.round(boost * 3.6);
-              this.lastPumpGainKmh = pumpGainKmh;
-              this.pumpBoostFlash = 1.0;
-            }
-          }
-        }
-
-        callbacks?.onLand?.({
-          position: this.position.clone(),
-          impactSpeed: Math.max(impactNormalSpeed, verticalFallSpeed * 0.6),
-          surface: this.surface,
-          pumped,
-          pumpGainKmh,
-          bailed: false,
-          trickBail: false,
-          trickLabel,
-          trickBoostKmh,
-          trickCount,
-        });
-      }
+      const bailedOnLanding = this.evaluateLanding(callbacks?.onLand);
       this.airTime = 0;
+      if (bailedOnLanding) return;
     } else if (this.grounded) {
-      // Smoothly decay any tiny residual air rotation if we touched down on a micro-hop
+      // Clear micro-hop airTime & smoothly decay any tiny residual air rotation
+      this.airTime = 0;
       this.flipAngle *= Math.max(0, 1 - dt * 20);
       this.spinAngle *= Math.max(0, 1 - dt * 20);
       this.flipVel = 0;
@@ -731,9 +446,9 @@ export class GoatController {
     this.exposureTick++;
     if (this.exposureTick % 6 === 0) {
       this.updateCliffExposure();
-      const { sample, horizDistSq } = this.course.findNearestSample(this.position);
-      const dropBelowTrack = sample.position.y - this.position.y;
-      const farOffTrack = horizDistSq > (sample.width * 2.2 + 28) ** 2;
+      const nearest = this.findNearestCached();
+      const dropBelowTrack = nearest.sample.position.y - this.position.y;
+      const farOffTrack = nearest.horizDistSq > (nearest.sample.width * 2.2 + 28) ** 2;
       // Trigger snappy out-of-bounds respawn as soon as you plummet > 22m below the cliff line!
       if (dropBelowTrack > 22 || (dropBelowTrack > 14 && farOffTrack)) {
         this.triggerBailout(true);
@@ -742,26 +457,401 @@ export class GoatController {
     }
   }
 
+  private projectSlopeForward(): void {
+    this._slopeForward.copy(this.forward).projectOnPlane(this.groundNormal);
+    if (this._slopeForward.lengthSq() > 0.0001) {
+      this._slopeForward.normalize();
+    } else {
+      this._slopeForward.copy(this.forward);
+    }
+  }
+
+  private bendVelocityOntoPlane(normal: THREE.Vector3, vn: number): void {
+    const speedBefore = this.velocity.length();
+    this.velocity.addScaledVector(normal, -vn);
+    const newLen = this.velocity.length();
+    if (newLen > 0.2) {
+      this.velocity.multiplyScalar(speedBefore / newLen);
+    }
+  }
+
+  private computeSlopeDeg(normalY: number): number {
+    return THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(normalY, -1, 1)));
+  }
+
+  private autoUprightAngle(angle: number, dt: number): number {
+    const twoPi = Math.PI * 2;
+    const err = Math.round(angle / twoPi) * twoPi - angle;
+    return Math.abs(err) < 1.15 ? angle + err * Math.min(1, dt * 7.5) : angle;
+  }
+
+  private findNearestCached(): NearestSampleResult {
+    const res = this.course.findNearestSample(this.position, this._nearestOut);
+    this._nearestOut = res;
+    return res;
+  }
+
+  private stepGround(
+    dt: number,
+    input: InputState,
+    surfCfg: ReturnType<typeof getSurfaceConfig>,
+    speed: number,
+  ): void {
+    this.projectSlopeForward();
+    this._right.crossVectors(this._slopeForward, this.groundNormal).normalize();
+
+    const forwardPitch = this._slopeForward.y;
+    const isSteep = this.slopeDeg > 24;
+    this._gravSlope.set(0, -30.0, 0).projectOnPlane(this.groundNormal);
+
+    const isDownhillPumpFace = forwardPitch < -0.14 && this.slopeDeg >= 15;
+    this.pumpReady = isDownhillPumpFace && !this.crouching;
+
+    let gravScale = surfCfg.downhillSlideBoost;
+    if (isDownhillPumpFace && this.crouching) {
+      gravScale *= 1.98;
+      this.activeGroundPump = Math.min(1, this.activeGroundPump + dt * 5.0);
+      this.velocity.addScaledVector(this._slopeForward, 7.5 * dt);
+    } else {
+      this.activeGroundPump = Math.max(0, this.activeGroundPump - dt * 4.5);
+      if (
+        (this.surface === SurfaceType.Granite || this.surface === SurfaceType.Turf) &&
+        isSteep &&
+        forwardPitch >= -0.08
+      ) {
+        const climbingEffort = Math.max(0, input.throttle) * 0.65 + (this.crouching ? 0.45 : 0);
+        gravScale *= Math.max(0.18, 1.0 - climbingEffort * 0.82);
+      }
+    }
+
+    this.velocity.addScaledVector(this._gravSlope, gravScale * dt);
+
+    const maxSprintSpeed = this.crouching ? 31.0 : 27.5;
+    const forwardSpeed = this.velocity.dot(this._slopeForward);
+
+    if (input.throttle > 0.01) {
+      const sprintHeadroom = Math.max(0.22, 1 - Math.max(0, forwardSpeed) / maxSprintSpeed);
+      const climbBonus = forwardPitch > 0.15 ? 1.38 : 1.0;
+      const accel = 30.0 * surfCfg.accelMul * climbBonus * (0.35 + 0.65 * sprintHeadroom);
+      this.velocity.addScaledVector(this._slopeForward, input.throttle * accel * dt);
+    } else if (input.throttle < -0.01) {
+      const brake = 34.0 * (0.6 + 0.4 * surfCfg.lateralGrip);
+      this.velocity.addScaledVector(this._slopeForward, input.throttle * brake * dt);
+      if (forwardSpeed > 0 && this.velocity.dot(this._slopeForward) < 0) {
+        this.velocity.addScaledVector(this._slopeForward, -this.velocity.dot(this._slopeForward));
+      }
+    }
+
+    const lateralSpeed = this.velocity.dot(this._right);
+    const steepSideGripBonus = isSteep && this.surface === SurfaceType.Granite ? 1.45 : 1.0;
+    const gripStrength = (this.crouching ? 13.0 : 8.8) * surfCfg.lateralGrip * steepSideGripBonus;
+    this.velocity.addScaledVector(this._right, -lateralSpeed * Math.min(1, gripStrength * dt));
+
+    const dragCoeff = surfCfg.drag * (this.crouching ? 0.55 : 1.0);
+    const aeroDrag = 0.0038 * speed * (this.crouching ? 0.58 : 1.0);
+    this.velocity.multiplyScalar(Math.max(0, 1 - (dragCoeff + aeroDrag) * dt));
+
+    const stickForce = this.crouching ? 18.0 : 9.0;
+    this.velocity.addScaledVector(this.groundNormal, -stickForce * dt);
+  }
+
+  private stepAir(dt: number, input: InputState): void {
+    this.activeGroundPump = Math.max(0, this.activeGroundPump - dt * 5.0);
+    this.pumpReady = this.airTime > 0.16 && this.velocity.y < 1.5 && !this.crouching;
+    this.velocity.y -= (this.crouching ? 52.0 : 31.5) * dt;
+    this.airTime += dt;
+
+    if (this.airTime > 0.12) {
+      const tuckSpinMul = this.crouching ? 1.2 : 1.0;
+      if (Math.abs(input.airPitch) > 0.22) {
+        const targetFlipVel = input.airPitch * 7.6 * tuckSpinMul;
+        this.flipVel += (targetFlipVel - this.flipVel) * Math.min(1, dt * 14);
+      } else {
+        this.flipVel *= Math.max(0, 1 - dt * 8);
+        this.flipAngle = this.autoUprightAngle(this.flipAngle, dt);
+      }
+
+      if (Math.abs(input.airSpin) > 0.22) {
+        const targetSpinVel = -input.airSpin * 8.6 * tuckSpinMul;
+        this.spinVel += (targetSpinVel - this.spinVel) * Math.min(1, dt * 13);
+      } else {
+        this.spinVel *= Math.max(0, 1 - dt * 8);
+        this.spinAngle = this.autoUprightAngle(this.spinAngle, dt);
+      }
+
+      this.flipAngle += this.flipVel * dt;
+      this.spinAngle += this.spinVel * dt;
+    }
+
+    this._tmpA.copy(this.forward).setY(0);
+    if (this._tmpA.lengthSq() > 0.001) {
+      this._tmpA.normalize();
+      this._right.crossVectors(this._tmpA, WORLD_UP).normalize();
+      this.velocity.addScaledVector(this._tmpA, input.throttle * 5.2 * dt);
+      if (Math.abs(input.steer) > 0.05) {
+        this.velocity.addScaledVector(this._right, input.steer * 12.5 * dt);
+      }
+    }
+    this.velocity.multiplyScalar(Math.max(0, 1 - 0.04 * dt));
+  }
+
+  private executeJump(jumpMul: number, onJump?: (e: JumpEvent) => void): void {
+    const steepWallKick = this.grounded && this.slopeDeg >= 40 && this.velocity.length() >= 6.0;
+    const isWallKick = (!this.grounded && this.wallCoyoteTimer > 0) || steepWallKick;
+    const chargeBonus = 1.0 + this.jumpCharge * 0.22;
+
+    if (isWallKick) {
+      const kickNormal = steepWallKick ? this.groundNormal : this.wallNormal;
+      this._tmpA.copy(WORLD_UP).multiplyScalar(0.68).addScaledVector(kickNormal, 0.38).normalize();
+    } else {
+      this._tmpA
+        .copy(WORLD_UP)
+        .multiplyScalar(0.78)
+        .addScaledVector(this.groundNormal, 0.22)
+        .normalize();
+    }
+
+    const vn = this.velocity.dot(this._tmpA);
+    if (vn < 0) {
+      this.velocity.addScaledVector(this._tmpA, -vn);
+    }
+    if (this.velocity.y > 4.5) {
+      this.velocity.y = 4.5;
+    }
+
+    if (isWallKick) {
+      this.velocity.addScaledVector(this._tmpA, 10.6 * chargeBonus);
+      this.velocity.addScaledVector(this.forward, 3.8);
+      this.wallRunning = false;
+      this.wallCoyoteTimer = 0;
+    } else {
+      this.velocity.addScaledVector(this._tmpA, 9.8 * jumpMul * chargeBonus);
+      this.velocity.addScaledVector(this.forward, 1.8 * chargeBonus);
+    }
+
+    const usedCharge = this.jumpCharge;
+    this.coyoteTimer = 0;
+    this.grounded = false;
+    this.jumpBufferTimer = 0;
+    this.justJumpedTimer = 0.15;
+    this.jumpCharge = 0;
+
+    onJump?.({
+      position: this.position.clone(),
+      charge: usedCharge,
+      surface: this.surface,
+      wallKick: isWallKick,
+    });
+  }
+
+  private evaluateLanding(onLand?: (e: LandingEvent) => void): boolean {
+    const impactNormalSpeed = Math.max(0, -this._preImpactVel.dot(this.groundNormal));
+    const verticalFallSpeed = Math.max(0, -this._preImpactVel.y);
+    const landSurf = getSurfaceConfig(this.surface);
+    const pumpInputActive = this.crouching || this.recentCrouchTimer > 0;
+
+    const twoPi = Math.PI * 2;
+    const nearestFlipMultiple = Math.round(this.flipAngle / twoPi) * twoPi;
+    const flipUprightErr = Math.abs(this.flipAngle - nearestFlipMultiple);
+    const attemptedFlip = Math.abs(this.flipAngle) > 1.35;
+    const completedFlips = Math.floor((Math.abs(this.flipAngle) + 0.95) / twoPi);
+    const completedSpins = Math.floor((Math.abs(this.spinAngle) + 1.05) / twoPi);
+    const trickBail = attemptedFlip && flipUprightErr > 1.38;
+
+    let trickLabel: string | null = null;
+    let trickBoostKmh = 0;
+    const trickCount = trickBail ? 0 : completedFlips + completedSpins;
+
+    if (!trickBail && trickCount > 0) {
+      const flipDir = this.flipAngle > 0 ? 'FRONTFLIP' : 'BACKFLIP';
+      const flipStr =
+        completedFlips >= 2
+          ? `${completedFlips === 2 ? 'DOUBLE' : `${completedFlips}×`} ${flipDir}`
+          : completedFlips === 1
+            ? flipDir
+            : '';
+      const spinStr = completedSpins > 0 ? `${completedSpins * 360}` : '';
+      trickLabel =
+        flipStr && spinStr
+          ? `${flipStr} ${spinStr}!`
+          : flipStr
+            ? `${flipStr}!`
+            : `${spinStr} SPIN!`;
+    }
+
+    this.flipAngle = 0;
+    this.spinAngle = 0;
+    this.flipVel = 0;
+    this.spinVel = 0;
+
+    if (trickBail || (impactNormalSpeed > 36 && !pumpInputActive && this.slopeDeg < 16)) {
+      this.triggerBailout(false);
+      onLand?.({
+        position: this.position.clone(),
+        impactSpeed: impactNormalSpeed,
+        surface: this.surface,
+        pumped: false,
+        pumpGainKmh: 0,
+        bailed: true,
+        trickBail,
+        trickLabel: null,
+        trickBoostKmh: 0,
+        trickCount: 0,
+      });
+      return true;
+    }
+
+    const downhillDir = this._tmpB.set(0, -1, 0).projectOnPlane(this.groundNormal);
+    this.projectSlopeForward();
+
+    if (trickCount > 0) {
+      const stompBoost = Math.min(13.5, 5.2 + (trickCount - 1) * 3.8);
+      this.velocity.addScaledVector(this._slopeForward, stompBoost);
+      trickBoostKmh = Math.round(stompBoost * 3.6);
+      this.pumpBoostFlash = 1.0;
+    }
+
+    let pumped = false;
+    let pumpGainKmh = 0;
+
+    if (downhillDir.lengthSq() > 0.015) {
+      downhillDir.normalize();
+      const goingDownhill =
+        this._slopeForward.y < -0.1 || downhillDir.dot(this._slopeForward) > 0.15;
+      if (goingDownhill && this.slopeDeg >= 8) {
+        const slopeFactor = THREE.MathUtils.clamp(this.slopeDeg / 28, 0.55, 1.55);
+        const energy = Math.max(verticalFallSpeed, impactNormalSpeed);
+        const pumpEfficiency = pumpInputActive ? 0.92 : 0.34;
+        const boost = Math.min(
+          18.0,
+          energy * pumpEfficiency * slopeFactor * landSurf.landingRetention,
+        );
+        this._tmpA
+          .copy(this._slopeForward)
+          .multiplyScalar(0.75)
+          .addScaledVector(downhillDir, 0.25)
+          .normalize();
+        this.velocity.addScaledVector(this._tmpA, boost);
+        if (pumpInputActive && boost > 2.2) {
+          pumped = true;
+          pumpGainKmh = Math.round(boost * 3.6);
+          this.pumpBoostFlash = 1.0;
+        }
+      }
+    }
+
+    onLand?.({
+      position: this.position.clone(),
+      impactSpeed: Math.max(impactNormalSpeed, verticalFallSpeed * 0.6),
+      surface: this.surface,
+      pumped,
+      pumpGainKmh,
+      bailed: false,
+      trickBail: false,
+      trickLabel,
+      trickBoostKmh,
+      trickCount,
+    });
+    return false;
+  }
+
+  private resolveTriangleContact(tri: THREE.Triangle, faceIndex: number): boolean {
+    const r = this.bodyRadius;
+    const cx = this.position.x;
+    const cy = this.position.y + this._scSphereOy;
+    const cz = this.position.z;
+
+    tri.closestPointToPoint(this._tmpA.set(cx, cy, cz), this._triClosest);
+    this._delta.set(cx, cy, cz).sub(this._triClosest);
+    const distSq = this._delta.lengthSq();
+
+    if (distSq < r * r) {
+      tri.getNormal(this._tmpB);
+      let pen: number;
+      if (distSq > 1e-10) {
+        const dist = Math.sqrt(distSq);
+        pen = r - dist;
+        this._normal.copy(this._delta).divideScalar(dist);
+        if (this._normal.dot(this._tmpB) < 0) {
+          this._normal.copy(this._tmpB);
+        }
+      } else {
+        pen = r;
+        this._normal.copy(this._tmpB);
+      }
+
+      if (!this._scHasFirstContact) {
+        this._firstContactNormal.copy(this._normal);
+        this._scHasFirstContact = true;
+      } else if (this._firstContactNormal.dot(this._normal) < -0.3) {
+        this._scPinchedInCrevice = true;
+      }
+
+      this.position.addScaledVector(this._normal, pen);
+
+      if (this._normal.y < 0.3) {
+        const hLen = Math.hypot(this._normal.x, this._normal.z);
+        if (hLen > 0.01) {
+          const nx = this._normal.x / hLen;
+          const nz = this._normal.z / hLen;
+          const vnH = this.velocity.x * nx + this.velocity.z * nz;
+          if (vnH < 0) {
+            this.velocity.x -= nx * vnH;
+            this.velocity.z -= nz * vnH;
+          }
+        }
+        if (this._normal.y < -0.15 && this.velocity.y > 0) {
+          this.velocity.y *= 0.65;
+        }
+      } else if (this._normal.y < 0.78) {
+        const vn = this.velocity.dot(this._normal);
+        if (vn < 0) {
+          this.velocity.addScaledVector(this._normal, -vn);
+          if (this.justJumpedTimer <= 0 && -vn > 3.5 && this.velocity.y > 3.0) {
+            this.velocity.y = Math.min(this.velocity.y, 3.0);
+          }
+        }
+      } else {
+        const vn = this.velocity.dot(this._normal);
+        if (vn < 0) {
+          this.velocity.addScaledVector(this._normal, -vn);
+        }
+      }
+
+      if (this._normal.y >= 0.3 && this.justJumpedTimer <= 0) {
+        this._scFoundGround = true;
+        this._floorNormalSum.add(this._normal);
+        if (this._normal.y > this._scBestGroundDot) {
+          this._scBestGroundDot = this._normal.y;
+          this._scBestSurface = this.course.getSurfaceForFace(faceIndex);
+        }
+      } else if (this._normal.y > -0.15 && this._normal.y < 0.3) {
+        this._scFoundWall = true;
+        this._wallNormalSum.add(this._normal);
+      }
+    }
+    return false;
+  }
+
   private resolveCollisions(wasGrounded: boolean): void {
     const bvh = this.course.bvh;
     const r = this.bodyRadius;
     const halfH = this.capsuleHalfHeight;
-    const sphereOffsetsY = [-halfH, halfH];
 
-    // Separate climbable floor contacts (<= 72°, ny >= 0.30) from vertical wall contacts (ny < 0.30)
-    // so touching a sheer cliff wall NEVER corrupts your floor normal!
-    let foundGround = false;
-    let bestGroundDot = -1;
-    let bestSurface: SurfaceType = this.surface;
-    const floorNormalSum = new THREE.Vector3();
+    this._scFoundGround = false;
+    this._scBestGroundDot = -1;
+    this._scBestSurface = this.surface;
+    this._floorNormalSum.set(0, 0, 0);
 
-    let foundWall = false;
-    const wallNormalSum = new THREE.Vector3();
-    let firstContactNormal: THREE.Vector3 | null = null;
-    let pinchedInCrevice = false;
+    this._scFoundWall = false;
+    this._wallNormalSum.set(0, 0, 0);
+    this._scHasFirstContact = false;
+    this._scPinchedInCrevice = false;
 
     for (let iter = 0; iter < 2; iter++) {
-      for (const oy of sphereOffsetsY) {
+      for (let s = 0; s < this.sphereOffsetsY.length; s++) {
+        const oy = this.sphereOffsetsY[s];
+        this._scSphereOy = oy;
         const cx = this.position.x;
         const cy = this.position.y + oy;
         const cz = this.position.z;
@@ -769,88 +859,12 @@ export class GoatController {
         this._box.min.set(cx - r, cy - r, cz - r);
         this._box.max.set(cx + r, cy + r, cz + r);
 
-        bvh.shapecast({
-          intersectsBounds: (box) => box.intersectsBox(this._box),
-          intersectsTriangle: (tri, faceIndex) => {
-            tri.closestPointToPoint(this._tmpA.set(cx, cy, cz), this._triClosest);
-            this._delta.set(cx, cy, cz).sub(this._triClosest);
-            const distSq = this._delta.lengthSq();
-
-            if (distSq < r * r && distSq > 1e-10) {
-              const dist = Math.sqrt(distSq);
-              const pen = r - dist;
-              this._normal.copy(this._delta).divideScalar(dist);
-
-              tri.getNormal(this._tmpB);
-              if (this._normal.dot(this._tmpB) < 0) {
-                this._normal.copy(this._tmpB);
-              }
-
-              // Detect opposing rock walls (tight V-crack pinch) so the goat can never get wedged!
-              if (!firstContactNormal) {
-                firstContactNormal = this._normal.clone();
-              } else if (firstContactNormal.dot(this._normal) < -0.3) {
-                pinchedInCrevice = true;
-              }
-
-              this.position.addScaledVector(this._normal, pen);
-
-              if (this._normal.y < 0.3) {
-                // Steep wall or slight jagged rock overhang:
-                // Project velocity ONLY against the horizontal wall plane (ny = 0) so climbing
-                // upward into an overhang facet NEVER punches you sideways off the cliff!
-                const hLen = Math.hypot(this._normal.x, this._normal.z);
-                if (hLen > 0.01) {
-                  const nx = this._normal.x / hLen;
-                  const nz = this._normal.z / hLen;
-                  const vnH = this.velocity.x * nx + this.velocity.z * nz;
-                  if (vnH < 0) {
-                    this.velocity.x -= nx * vnH;
-                    this.velocity.z -= nz * vnH;
-                  }
-                }
-                if (this._normal.y < -0.15 && this.velocity.y > 0) {
-                  this.velocity.y *= 0.65;
-                }
-              } else if (this._normal.y < 0.78) {
-                // Diagonal transition ramp between road & cliff (38°–72°):
-                // Absorb sideways slam cleanly along the ramp instead of catapulting the goat UP & OUT!
-                const vn = this.velocity.dot(this._normal);
-                if (vn < 0) {
-                  this.velocity.addScaledVector(this._normal, -vn);
-                  // Cap sudden upward/outward wedge kick from hitting the diagonal bank at speed
-                  if (this.justJumpedTimer <= 0 && -vn > 3.5 && this.velocity.y > 3.0) {
-                    this.velocity.y = Math.min(this.velocity.y, 3.0);
-                  }
-                }
-              } else {
-                const vn = this.velocity.dot(this._normal);
-                if (vn < 0) {
-                  this.velocity.addScaledVector(this._normal, -vn);
-                }
-              }
-
-              if (this._normal.y >= 0.3 && this.justJumpedTimer <= 0) {
-                foundGround = true;
-                floorNormalSum.add(this._normal);
-                if (this._normal.y > bestGroundDot) {
-                  bestGroundDot = this._normal.y;
-                  bestSurface = this.course.getSurfaceForFace(faceIndex);
-                }
-              } else if (this._normal.y > -0.15 && this._normal.y < 0.3) {
-                foundWall = true;
-                wallNormalSum.add(this._normal);
-              }
-            }
-            return false;
-          },
-        });
+        bvh.shapecast(this._shapecastCallbacks);
       }
     }
 
-    // Crevice Escape Valve: if wedged between opposing rock faces, pop cleanly out toward track center!
-    if (pinchedInCrevice) {
-      const { sample } = this.course.findNearestSample(this.position);
+    if (this._scPinchedInCrevice) {
+      const { sample } = this.findNearestCached();
       this._tmpA.subVectors(sample.position, this.position);
       this._tmpA.y = 0;
       if (this._tmpA.lengthSq() > 0.01) {
@@ -860,11 +874,10 @@ export class GoatController {
       }
     }
 
-    // Evaluate wall-running state (only when airborne against a sheer cliff with forward speed!)
-    if (foundWall && wallNormalSum.lengthSq() > 0.001) {
-      this.wallNormal.copy(wallNormalSum).normalize();
+    if (this._scFoundWall && this._wallNormalSum.lengthSq() > 0.001) {
+      this.wallNormal.copy(this._wallNormalSum).normalize();
       const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
-      if (!foundGround && horizSpeed > 8.5 && this.justJumpedTimer <= 0) {
+      if (!this._scFoundGround && horizSpeed > 8.5 && this.justJumpedTimer <= 0) {
         this.wallRunning = true;
         this._right.crossVectors(this.forward, WORLD_UP).normalize();
         this.wallSide = this.wallNormal.dot(this._right) > 0 ? -1 : 1;
@@ -877,35 +890,22 @@ export class GoatController {
       this.wallSide = 0;
     }
 
-    if (foundGround && floorNormalSum.lengthSq() > 0.0001) {
+    if (this._scFoundGround && this._floorNormalSum.lengthSq() > 0.0001) {
       this.grounded = true;
-      this.groundNormal.copy(floorNormalSum).normalize();
-      this.surface = bestSurface;
-      this.slopeDeg = THREE.MathUtils.radToDeg(
-        Math.acos(THREE.MathUtils.clamp(this.groundNormal.y, -1, 1)),
-      );
-      // Keep grounded velocity smoothly tangent to slopes (no catapulting off diagonal ramps!)
+      this.groundNormal.copy(this._floorNormalSum).normalize();
+      this.surface = this._scBestSurface;
+      this.slopeDeg = this.computeSlopeDeg(this.groundNormal.y);
       if (wasGrounded && this.justJumpedTimer <= 0) {
         const vn = this.velocity.dot(this.groundNormal);
         if (this.groundNormal.y >= 0.64 && vn > 0 && vn < 15.0) {
-          const speedBefore = this.velocity.length();
-          this.velocity.addScaledVector(this.groundNormal, -vn);
-          const newLen = this.velocity.length();
-          if (newLen > 0.2) {
-            this.velocity.multiplyScalar(speedBefore / newLen);
-          }
+          this.bendVelocityOntoPlane(this.groundNormal, vn);
         } else if (this.groundNormal.y < 0.64 && vn > 0 && vn < 10.0) {
-          // On steep diagonal banks (38°-72°): cleanly cancel outward kick without twisting sideways!
           this.velocity.addScaledVector(this.groundNormal, -vn * 0.85);
         }
       }
       return;
     }
 
-    // Slope-Aligned Contour Adhesion Probe:
-    // Keeps hooves firmly glued over hills & roller crests while preserving full speed!
-    // You only detach when you deliberately press Space, hit a true sheer drop (Chasm Leap),
-    // or blast off an extreme sharp lip (> 16 m/s normal lift) while upright.
     if (wasGrounded && this.justJumpedTimer <= 0) {
       const probeDir = this._rayDir
         .copy(this.groundNormal)
@@ -926,19 +926,11 @@ export class GoatController {
 
         if (n.y >= 0.3 && n.dot(this.groundNormal) > 0.48 && liftOut < maxCrestHold) {
           this.position.copy(hit.point).addScaledVector(probeDir, -(feetOffset - 0.02));
-          // Bend velocity smoothly onto the new slope plane while preserving momentum!
-          const speedBefore = this.velocity.length();
-          this.velocity.addScaledVector(n, -liftOut);
-          const newLen = this.velocity.length();
-          if (newLen > 0.2) {
-            this.velocity.multiplyScalar(speedBefore / newLen);
-          }
+          this.bendVelocityOntoPlane(n, liftOut);
           this.grounded = true;
           this.groundNormal.copy(n).normalize();
           this.surface = this.course.getSurfaceForFace(hit.faceIndex ?? -1);
-          this.slopeDeg = THREE.MathUtils.radToDeg(
-            Math.acos(THREE.MathUtils.clamp(this.groundNormal.y, -1, 1)),
-          );
+          this.slopeDeg = this.computeSlopeDeg(this.groundNormal.y);
           return;
         }
       }
@@ -951,8 +943,8 @@ export class GoatController {
     this._right.crossVectors(this.forward, WORLD_UP).normalize();
     let maxDrop = 0;
 
-    for (const side of [-1, 1]) {
-      this._rayOrigin.copy(this.position).addScaledVector(this._right, side * 5.2);
+    for (let i = 0; i < this.sideSigns.length; i++) {
+      this._rayOrigin.copy(this.position).addScaledVector(this._right, this.sideSigns[i] * 5.2);
       this._rayOrigin.y += 1.0;
       this._rayDir.set(0, -1, 0);
       this._ray.set(this._rayOrigin, this._rayDir);
@@ -987,6 +979,12 @@ export class GoatController {
     this.velocity.multiplyScalar(Math.max(0, 1 - 1.2 * dt));
     this.position.addScaledVector(this.velocity, dt);
     this.resolveCollisions(false);
+    // Keep bailed-out goat visually tumbling instead of leaking grounded/wallRunning state
+    this.grounded = false;
+    this.wallRunning = false;
+    this.wallSide = 0;
+    this.flipAngle += this.flipVel * dt;
+    this.spinAngle += this.spinVel * dt;
     this.up.applyAxisAngle(this.forward, dt * 5.5).normalize();
   }
 
@@ -1003,7 +1001,6 @@ export class GoatController {
     out.pumpBoostFlash = Math.max(this.pumpBoostFlash, this.activeGroundPump * 0.55);
     out.pumpingNow = this.activeGroundPump > 0.1;
     out.pumpReady = this.pumpReady;
-    out.lastPumpGainKmh = this.lastPumpGainKmh;
     out.slopeDeg = this.slopeDeg;
     out.surface = this.surface;
     out.groundNormal.copy(this.groundNormal);
@@ -1019,7 +1016,12 @@ export class GoatController {
     out.headbuttAnim = this.headbuttAnim;
     out.bleatAnim = this.bleatAnim;
     out.apexBleatReady =
-      !this.grounded && this.airTime >= 0.24 && this.velocity.y > -8 && this.apexBleatCooldown <= 0;
+      !this.grounded &&
+      !this.bailedOut &&
+      !this.finishedMode &&
+      this.airTime >= 0.22 &&
+      this.velocity.y > -8 &&
+      this.apexBleatCooldown <= 0;
     out.flipAngle = this.flipAngle;
     out.spinAngle = this.spinAngle;
     out.exposureHeight = this.exposureHeight;

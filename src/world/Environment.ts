@@ -34,14 +34,14 @@ function fbm2(x: number, z: number): number {
 }
 
 export class AlpineEnvironment {
-  public sunLight: THREE.DirectionalLight;
-  public currentPresetId: ScenePresetId = 'noon';
+  public readonly sunLight: THREE.DirectionalLight;
 
   private readonly scene: THREE.Scene;
   private readonly fog: THREE.FogExp2;
+  private readonly skyMesh: THREE.Mesh;
   private readonly skyMat: THREE.ShaderMaterial;
   private readonly hemiLight: THREE.HemisphereLight;
-  private readonly sunOffset = new THREE.Vector3(210, 270, 135);
+  private readonly sunOffset = new THREE.Vector3();
   private readonly snowPoints: THREE.Points;
   private readonly snowPositions: Float32Array;
   private readonly snowSpeeds: Float32Array;
@@ -53,11 +53,12 @@ export class AlpineEnvironment {
 
   constructor(scene: THREE.Scene, options?: { isMobile?: boolean }) {
     const isMobile = options?.isMobile ?? false;
+    const noon = getScenePreset('noon');
     this.scene = scene;
-    // Crisp high-altitude cobalt alpine sky + atmospheric depth fog
-    scene.background = new THREE.Color(0x5da4e8);
-    this.fog = new THREE.FogExp2(0x8bc0ec, 0.00048);
+    scene.background = new THREE.Color(noon.sceneBg);
+    this.fog = new THREE.FogExp2(noon.fogColor, noon.fogDensity);
     scene.fog = this.fog;
+    this.sunOffset.set(noon.sunOffset[0], noon.sunOffset[1], noon.sunOffset[2]);
 
     // Sky dome with alpine zenith-to-horizon gradient + sun halo
     const skyGeo = new THREE.SphereGeometry(2800, 32, 20);
@@ -65,12 +66,12 @@ export class AlpineEnvironment {
       side: THREE.BackSide,
       depthWrite: false,
       uniforms: {
-        topColor: { value: new THREE.Color(0x114494) },
-        midColor: { value: new THREE.Color(0x5aa4e6) },
-        horizonColor: { value: new THREE.Color(0xcde5fa) },
-        sunDir: { value: new THREE.Vector3(210, 270, 135).normalize() },
-        sunHaloColor: { value: new THREE.Color(0xfff0c7) },
-        sunHaloStrength: { value: 0.9 },
+        topColor: { value: new THREE.Color(noon.skyTop) },
+        midColor: { value: new THREE.Color(noon.skyMid) },
+        horizonColor: { value: new THREE.Color(noon.skyHorizon) },
+        sunDir: { value: this.sunOffset.clone().normalize() },
+        sunHaloColor: { value: new THREE.Color(noon.sunHaloColor) },
+        sunHaloStrength: { value: noon.sunHaloStrength },
       },
       vertexShader: `
         varying vec3 vWorldDir;
@@ -100,15 +101,17 @@ export class AlpineEnvironment {
         }
       `,
     });
-    scene.add(new THREE.Mesh(skyGeo, this.skyMat));
+    this.skyMesh = new THREE.Mesh(skyGeo, this.skyMat);
+    this.skyMesh.frustumCulled = false;
+    scene.add(this.skyMesh);
 
     // Dramatic alpine sunlight (high cross-light from right-rear so BOTH the inner left cliff
     // AND the opposite Chasm Leap rock face catch golden alpine sun, never solid black!)
-    this.hemiLight = new THREE.HemisphereLight(0xc8e4ff, 0x8493a6, 1.2);
+    this.hemiLight = new THREE.HemisphereLight(noon.hemiSky, noon.hemiGround, noon.hemiIntensity);
     scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff2da, 2.2);
-    this.sunLight.position.set(220, 290, 140);
+    this.sunLight = new THREE.DirectionalLight(noon.sunColor, noon.sunIntensity);
+    this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = true;
     const shadowSize = isMobile ? 1024 : 2048;
     this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
@@ -154,12 +157,14 @@ export class AlpineEnvironment {
     this.buildPineForest(scene, isMobile ? 320 : 700);
   }
 
-  private createSnowflakeTexture(): THREE.CanvasTexture {
+  private createSnowflakeTexture(): THREE.CanvasTexture | null {
+    if (typeof document === 'undefined') return null;
     const size = 32;
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
-    const ctx = canvas.getContext('2d')!;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
     const grad = ctx.createRadialGradient(size / 2, size / 2, 1, size / 2, size / 2, size / 2);
     grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
     grad.addColorStop(0.55, 'rgba(235, 246, 255, 0.85)');
@@ -171,9 +176,11 @@ export class AlpineEnvironment {
     return tex;
   }
 
-  public setPreset(id: ScenePresetId, renderer: THREE.WebGLRenderer): ScenePreset {
+  public setPreset(
+    id: ScenePresetId,
+    renderer: Pick<THREE.WebGLRenderer, 'toneMappingExposure'>,
+  ): ScenePreset {
     const preset = getScenePreset(id);
-    this.currentPresetId = preset.id;
 
     if (this.scene.background instanceof THREE.Color) {
       this.scene.background.setHex(preset.sceneBg);
@@ -217,6 +224,8 @@ export class AlpineEnvironment {
   }
 
   public update(dt: number, anchorPos: THREE.Vector3): void {
+    // Keep sky dome centered on the camera so horizon & sun halo never drift down the 1.3km course
+    this.skyMesh.position.copy(anchorPos);
     if (this.snowIntensity <= 0.01) return;
 
     const halfX = this.snowBoxX * 0.5;
@@ -262,6 +271,7 @@ export class AlpineEnvironment {
     const pos = geo.attributes.position as THREE.BufferAttribute;
     const colors = new Float32Array(pos.count * 3);
     const col = new THREE.Color();
+    const tmpCol = new THREE.Color();
 
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
@@ -281,9 +291,12 @@ export class AlpineEnvironment {
       // Rise into epic jagged alpine peaks across the valley & far background
       if (distFromValley > 220) {
         const rise = Math.min(1, (distFromValley - 220) / 720);
-        // Suppress mountains right behind/inside the playable cliff corridor (x in [-220, 180], z in [80, -1100])
-        const inPlayableBox = x > -190 && x < 180 && z < 160 && z > -1150;
-        const corridorMask = inPlayableBox ? 0.08 : 1.0;
+        // Smoothly suppress mountains inside the full playable cliff corridor (including Finish Meadow down to z = -1350)
+        const dxBox = Math.max(0, -190 - x, x - 180);
+        const dzBox = Math.max(0, z - 160, -1350 - z);
+        const boxDist = Math.hypot(dxBox, dzBox);
+        const tMask = THREE.MathUtils.clamp(boxDist / 90, 0, 1);
+        const corridorMask = 0.08 + 0.92 * (tMask * tMask * (3 - 2 * tMask));
         y +=
           corridorMask * (rise * rise * 780 * (0.45 + ridgeNoise * 0.75) + rise * sharpPeak * 340);
       } else {
@@ -292,8 +305,8 @@ export class AlpineEnvironment {
       }
 
       // Dramatic Matterhorn-like jagged spires in the far horizon (-Z)
-      if (z < -1250) {
-        const farFactor = Math.min(1, (-1250 - z) / 550);
+      if (z < -1350) {
+        const farFactor = Math.min(1, (-1350 - z) / 550);
         y += farFactor * (460 + ridgeNoise * 520 + sharpPeak * 380);
       }
 
@@ -304,11 +317,11 @@ export class AlpineEnvironment {
         // Glacial turquoise river bed in valley floor
         col.setHex(0x3a7d8c);
       } else if (y < -140) {
-        col.setHex(0x385432).lerp(new THREE.Color(0x4c683d), ridgeNoise);
+        col.setHex(0x385432).lerp(tmpCol.setHex(0x4c683d), ridgeNoise);
       } else if (y < 90) {
-        col.setHex(0x63676e).lerp(new THREE.Color(0x8a867e), ridgeNoise);
+        col.setHex(0x63676e).lerp(tmpCol.setHex(0x8a867e), ridgeNoise);
       } else if (y < 230) {
-        col.setHex(0x8f8c86).lerp(new THREE.Color(0xeef5fc), (y - 90) / 140);
+        col.setHex(0x8f8c86).lerp(tmpCol.setHex(0xeef5fc), (y - 90) / 140);
       } else {
         col.setHex(0xf2f7fc);
       }
@@ -362,8 +375,7 @@ export class AlpineEnvironment {
     const inst = new THREE.InstancedMesh(coneGeo, coneMat, treeCount);
     const dummy = new THREE.Object3D();
 
-    let placed = 0;
-    for (let i = 0; i < treeCount * 2 && placed < treeCount; i++) {
+    for (let i = 0; i < treeCount; i++) {
       const z = -1250 + hash2(i, 1.3) * 1450;
       const valleyCenter = 280 + Math.sin(z * 0.0022) * 140;
       const side = hash2(i, 7.9) > 0.5 ? 1 : -1;
@@ -374,8 +386,7 @@ export class AlpineEnvironment {
       dummy.scale.set(s, s * (0.9 + hash2(i, 5.2) * 0.5), s);
       dummy.rotation.y = hash2(i, 8.1) * Math.PI * 2;
       dummy.updateMatrix();
-      inst.setMatrixAt(placed, dummy.matrix);
-      placed++;
+      inst.setMatrixAt(i, dummy.matrix);
     }
     inst.instanceMatrix.needsUpdate = true;
     scene.add(inst);

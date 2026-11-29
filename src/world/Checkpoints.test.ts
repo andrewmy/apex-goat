@@ -126,4 +126,93 @@ describe('CheckpointManager', () => {
     expect(mgr.currentSplits).toEqual([]);
     expect(mgr.getLastCheckpoint()).toBeNull();
   });
+
+  it('ignores gate crossings before startRun() is called', () => {
+    const mgr = new CheckpointManager(makeCheckpoints());
+    expect(mgr.update(0.1, new THREE.Vector3(0, 100, -100), null)).toBeNull();
+    expect(mgr.nextIndex).toBe(0);
+  });
+
+  it('measures vertical clearance along slope-aligned cp.up on steep chutes', () => {
+    const angle = Math.PI / 4; // 45° downhill slope
+    const forward = new THREE.Vector3(0, -Math.sin(angle), -Math.cos(angle)).normalize();
+    const up = new THREE.Vector3(0, Math.cos(angle), -Math.sin(angle)).normalize();
+    const cp: CheckpointDef = {
+      index: 0,
+      name: 'STEEP CHUTE',
+      t: 0.5,
+      position: new THREE.Vector3(0, 200, -100),
+      forward,
+      right: new THREE.Vector3(1, 0, 0),
+      up,
+      width: 16,
+      isFinish: true,
+    };
+    const mgr = new CheckpointManager([cp]);
+    mgr.startRun();
+
+    // 13m forward along the 45° slope + 14m above the slope normal -> world-Y diff is ~19.1m (> 18m),
+    // but slope-normal distance is 14m (<= 18m), so it must still register!
+    const playerPos = cp.position.clone().addScaledVector(forward, 13).addScaledVector(up, 14);
+    // Flip sign: -13 * sin(45) + 14 * cos(45) = +0.71m? Test 13m forward + 14m *below* slope normal (Wait: 13m forward drops -9.2m Y; 14m *down* would be -19.1m Y, or -1m forward + 16m up? Let's test 13m along forward + 16m along -up -> world dy = -20.5m, normal dist = 16m <= 18m!)
+    const steepAirPos = cp.position.clone().addScaledVector(forward, 13).addScaledVector(up, -16);
+    expect(Math.abs(steepAirPos.y - cp.position.y)).toBeGreaterThan(18);
+    expect(playerPos.distanceTo(cp.position)).toBeGreaterThan(0);
+
+    const split = mgr.update(10.0, steepAirPos, null);
+    expect(split).not.toBeNull();
+  });
+
+  it('recovers from a single missed intermediate checkpoint without soft-locking the run', () => {
+    const cps: CheckpointDef[] = [
+      {
+        index: 0,
+        name: 'CP 1',
+        t: 0.25,
+        position: new THREE.Vector3(0, 200, -100),
+        forward: new THREE.Vector3(0, 0, -1),
+        right: new THREE.Vector3(1, 0, 0),
+        up: new THREE.Vector3(0, 1, 0),
+        width: 16,
+        isFinish: false,
+      },
+      {
+        index: 1,
+        name: 'CP 2',
+        t: 0.55,
+        position: new THREE.Vector3(0, 100, -200),
+        forward: new THREE.Vector3(0, 0, -1),
+        right: new THREE.Vector3(1, 0, 0),
+        up: new THREE.Vector3(0, 1, 0),
+        width: 16,
+        isFinish: false,
+      },
+      {
+        index: 2,
+        name: 'FINISH',
+        t: 0.9,
+        position: new THREE.Vector3(0, 0, -300),
+        forward: new THREE.Vector3(0, 0, -1),
+        right: new THREE.Vector3(1, 0, 0),
+        up: new THREE.Vector3(0, 1, 0),
+        width: 20,
+        isFinish: true,
+      },
+    ];
+    const mgr = new CheckpointManager(cps);
+    mgr.startRun();
+
+    // Skipping straight to FINISH from start (nextIndex = 0) is still blocked
+    expect(mgr.update(1.0, new THREE.Vector3(0, 0, -300), null)).toBeNull();
+
+    // Flying past CP 1 and hitting CP 2 auto-advances cleanly instead of soft-locking
+    const split2 = mgr.update(12.0, new THREE.Vector3(0, 100, -201), null);
+    expect(split2?.checkpoint.index).toBe(1);
+    expect(mgr.nextIndex).toBe(2);
+
+    // Finish gate now triggers normally
+    const finish = mgr.update(15.0, new THREE.Vector3(0, 0, -301), null);
+    expect(finish?.isFinish).toBe(true);
+    expect(mgr.runFinished).toBe(true);
+  });
 });

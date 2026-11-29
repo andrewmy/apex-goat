@@ -26,7 +26,6 @@ export interface ComboTickResult {
 export class ComboTracker {
   public totalScore = 0;
   public bestStyle = 0;
-  public maxMultiplier = 0;
 
   private activePoints = 0;
   private multiplier = 0;
@@ -37,6 +36,18 @@ export class ComboTracker {
   private lastEvent: ComboSnapshot['lastEvent'] = 'none';
   private lastBankedAmount = 0;
   private eventAge = 99;
+  private readonly _tickResult: ComboTickResult = { bankedAmount: 0 };
+  private readonly _snapshot: ComboSnapshot = {
+    totalScore: 0,
+    bestStyle: 0,
+    activePoints: 0,
+    multiplier: 0,
+    timeRemainingFrac: 0,
+    recentTricks: this.recentTricks,
+    lastEvent: 'none',
+    lastBankedAmount: 0,
+    eventAge: 99,
+  };
 
   constructor() {
     try {
@@ -49,7 +60,6 @@ export class ComboTracker {
 
   public reset(): void {
     this.totalScore = 0;
-    this.maxMultiplier = 0;
     this.activePoints = 0;
     this.multiplier = 0;
     this.timer = 0;
@@ -61,11 +71,9 @@ export class ComboTracker {
 
   /** Adds a trick to the current chain and returns the new multiplier. */
   public addTrick(label: string, basePoints: number): number {
+    if (!Number.isFinite(basePoints) || basePoints <= 0) return this.multiplier;
     this.activePoints += basePoints;
     this.multiplier += 1;
-    if (this.multiplier > this.maxMultiplier) {
-      this.maxMultiplier = this.multiplier;
-    }
     this.timer = this.maxWindow;
     this.recentTricks.push(label);
     if (this.recentTricks.length > 4) {
@@ -78,18 +86,18 @@ export class ComboTracker {
 
   public update(dt: number, holdDecay: boolean): ComboTickResult {
     this.eventAge += dt;
+    this._tickResult.bankedAmount = 0;
     if (this.multiplier <= 0) {
-      return { bankedAmount: 0 };
+      return this._tickResult;
     }
 
     if (!holdDecay) {
       this.timer -= dt;
       if (this.timer <= 0) {
-        const banked = this.bank();
-        return { bankedAmount: banked };
+        this._tickResult.bankedAmount = this.bank();
       }
     }
-    return { bankedAmount: 0 };
+    return this._tickResult;
   }
 
   public bank(): number {
@@ -133,16 +141,16 @@ export class ComboTracker {
   }
 
   public getSnapshot(): ComboSnapshot {
-    return {
-      totalScore: this.totalScore,
-      bestStyle: this.bestStyle,
-      activePoints: this.activePoints,
-      multiplier: this.multiplier,
-      timeRemainingFrac: this.multiplier > 0 ? Math.max(0, this.timer / this.maxWindow) : 0,
-      recentTricks: this.recentTricks,
-      lastEvent: this.lastEvent,
-      lastBankedAmount: this.lastBankedAmount,
-      eventAge: this.eventAge,
-    };
+    const s = this._snapshot;
+    s.totalScore = this.totalScore;
+    s.bestStyle = this.bestStyle;
+    s.activePoints = this.activePoints;
+    s.multiplier = this.multiplier;
+    s.timeRemainingFrac = this.multiplier > 0 ? Math.max(0, this.timer / this.maxWindow) : 0;
+    s.recentTricks = this.recentTricks;
+    s.lastEvent = this.lastEvent;
+    s.lastBankedAmount = this.lastBankedAmount;
+    s.eventAge = this.eventAge;
+    return s;
   }
 }

@@ -4,6 +4,8 @@ import { InputManager } from './InputManager';
 
 function makeMockGamepad(options?: {
   id?: string;
+  index?: number;
+  mapping?: GamepadMappingType;
   axes?: number[];
   pressedButtons?: number[];
   buttonValues?: Record<number, number>;
@@ -21,10 +23,10 @@ function makeMockGamepad(options?: {
 
   return {
     id: options?.id ?? 'Xbox Wireless Controller',
-    index: 0,
+    index: options?.index ?? 0,
     connected: true,
     timestamp: 0,
-    mapping: 'standard',
+    mapping: options?.mapping ?? 'standard',
     axes: options?.axes ?? [0, 0, 0, 0],
     buttons,
     hapticActuators: options?.legacyPulse ? [{ pulse: options.legacyPulse }] : [],
@@ -184,5 +186,55 @@ describe('InputManager', () => {
     now = 1500;
     manager.rumble(0.4, 0.7, 120, false);
     expect(legacyPulse).toHaveBeenCalledWith(0.7, 120);
+  });
+
+  it('ignores modified browser shortcuts (Cmd/Ctrl/Alt), clears held keys on Meta release, and supports Enter confirm', () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyR', metaKey: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyT', metaKey: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyM', ctrlKey: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', metaKey: true }));
+
+    const state = manager.poll();
+    expect(state.restartJustPressed).toBe(false);
+    expect(state.sceneCycleJustPressed).toBe(false);
+    expect(state.mapToggleJustPressed).toBe(false);
+    expect(state.throttle).toBe(0); // Cmd+W must NOT stick W down!
+
+    // Pressing W then releasing Meta clears keys (macOS suppressed-keyup safety)
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW' }));
+    expect(manager.poll().throttle).toBe(1);
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta', code: 'MetaLeft' }));
+    expect(manager.poll().throttle).toBe(0);
+
+    // Enter emits confirmJustPressed once
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Enter' }));
+    expect(manager.poll().confirmJustPressed).toBe(true);
+    expect(manager.poll().confirmJustPressed).toBe(false);
+  });
+
+  it('clears gamepad edge flags on disconnect and prefers standard-mapped pads over virtual slot-0 HID', () => {
+    const getGamepads = vi.fn<() => (Gamepad | null)[]>();
+    vi.stubGlobal('navigator', { maxTouchPoints: 0, getGamepads });
+
+    // Hold Jump on pad, then disconnect, then reconnect with Jump released -> must NOT emit phantom jumpJustReleased
+    getGamepads.mockReturnValue([makeMockGamepad({ pressedButtons: [0] })]);
+    expect(manager.poll().jumpJustPressed).toBe(true);
+    getGamepads.mockReturnValue([]);
+    expect(manager.poll().gamepadConnected).toBe(false);
+    getGamepads.mockReturnValue([makeMockGamepad({ pressedButtons: [] })]);
+    expect(manager.poll().jumpJustReleased).toBe(false);
+
+    // Non-standard HID at slot 0 must not shadow a real 'standard' controller at slot 1
+    const virtualHid = makeMockGamepad({ id: 'RGB Keyboard HID', mapping: '', index: 0 });
+    const realPad = makeMockGamepad({
+      id: 'DualSense Wireless Controller',
+      pressedButtons: [0],
+      mapping: 'standard',
+      index: 1,
+    });
+    getGamepads.mockReturnValue([virtualHid, realPad]);
+    const polled = manager.poll();
+    expect(polled.gamepadLayout).toBe('playstation');
+    expect(polled.jumpJustPressed).toBe(true);
   });
 });

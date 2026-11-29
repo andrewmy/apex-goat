@@ -4,29 +4,25 @@ export type GoatCoatId = 'alpine' | 'ibex' | 'slate' | 'gold';
 
 export interface GoatCoatPreset {
   id: GoatCoatId;
-  label: string;
   coatColor: number;
   accentColor: number;
-  swatch: string;
 }
 
 export const GOAT_COAT_PRESETS: readonly GoatCoatPreset[] = [
-  { id: 'alpine', label: 'Alpine', coatColor: 0xf4f0e6, accentColor: 0xe2d9c8, swatch: '#f4f0e6' },
-  { id: 'ibex', label: 'Ibex', coatColor: 0xc29e76, accentColor: 0x8f6b47, swatch: '#c29e76' },
-  { id: 'slate', label: 'Slate', coatColor: 0x627082, accentColor: 0x3b4656, swatch: '#627082' },
-  { id: 'gold', label: 'Gold', coatColor: 0xe8be62, accentColor: 0xb98a36, swatch: '#e8be62' },
+  { id: 'alpine', coatColor: 0xf4f0e6, accentColor: 0xe2d9c8 },
+  { id: 'ibex', coatColor: 0xc29e76, accentColor: 0x8f6b47 },
+  { id: 'slate', coatColor: 0x627082, accentColor: 0x3b4656 },
+  { id: 'gold', coatColor: 0xe8be62, accentColor: 0xb98a36 },
 ];
 
 export interface LegJoints {
   hip: THREE.Group; // mounted on torso
   upper: THREE.Group;
   lower: THREE.Group;
-  hoof: THREE.Mesh;
   upperLen: number;
   lowerLen: number;
   hipLocalOffset: THREE.Vector3;
   isFront: boolean;
-  isLeft: boolean;
 }
 
 interface SharedGoatAssets {
@@ -125,13 +121,13 @@ export class GoatRig {
 
   private readonly coatMat: THREE.MeshStandardMaterial;
   private readonly woolAccentMat: THREE.MeshStandardMaterial;
-  private readonly darkMat: THREE.MeshStandardMaterial;
 
   constructor(options?: {
     coatColor?: number;
     accentColor?: number;
+    coatMat?: THREE.MeshStandardMaterial;
+    accentMat?: THREE.MeshStandardMaterial;
     opacity?: number;
-    isGhost?: boolean;
     castShadow?: boolean;
   }) {
     const assets = getSharedGoatAssets();
@@ -139,26 +135,30 @@ export class GoatRig {
     const accentHex = options?.accentColor ?? 0xded5c5;
     const opacity = options?.opacity ?? 1.0;
     const transparent = opacity < 0.99;
-    const castsShadow = options?.castShadow ?? !options?.isGhost;
+    const castsShadow = options?.castShadow ?? !transparent;
 
-    this.coatMat = new THREE.MeshStandardMaterial({
-      color: coatHex,
-      roughness: 0.9,
-      metalness: 0.02,
-      flatShading: true,
-      transparent,
-      opacity,
-    });
+    this.coatMat =
+      options?.coatMat ??
+      new THREE.MeshStandardMaterial({
+        color: coatHex,
+        roughness: 0.9,
+        metalness: 0.02,
+        flatShading: true,
+        transparent,
+        opacity,
+      });
 
-    this.woolAccentMat = new THREE.MeshStandardMaterial({
-      color: accentHex,
-      roughness: 0.94,
-      flatShading: true,
-      transparent,
-      opacity,
-    });
+    this.woolAccentMat =
+      options?.accentMat ??
+      new THREE.MeshStandardMaterial({
+        color: accentHex,
+        roughness: 0.94,
+        flatShading: true,
+        transparent,
+        opacity,
+      });
 
-    this.darkMat = transparent
+    const darkMat = transparent
       ? new THREE.MeshStandardMaterial({
           color: 0x1d2026,
           roughness: 0.45,
@@ -228,7 +228,7 @@ export class GoatRig {
     this.goproMount.position.set(0, 0.39, -0.22);
     this.bodyPivot.add(this.goproMount);
 
-    const goproBody = new THREE.Mesh(assets.goproBodyGeo, this.darkMat);
+    const goproBody = new THREE.Mesh(assets.goproBodyGeo, darkMat);
     goproBody.position.set(0, 0.03, 0);
     this.goproMount.add(goproBody);
 
@@ -268,7 +268,7 @@ export class GoatRig {
     this.headPivot.add(muzzle);
 
     // Black nose tip
-    const nose = new THREE.Mesh(assets.noseGeo, this.darkMat);
+    const nose = new THREE.Mesh(assets.noseGeo, darkMat);
     nose.position.set(0, -0.05, -0.32);
     this.headPivot.add(nose);
 
@@ -292,7 +292,7 @@ export class GoatRig {
       hornGroup.rotation.x = 0.24;
       hornGroup.rotation.z = -side * 0.16;
 
-      const seg1 = new THREE.Mesh(assets.hornSeg1Geo, this.darkMat);
+      const seg1 = new THREE.Mesh(assets.hornSeg1Geo, darkMat);
       seg1.position.set(0, 0.09, 0);
       hornGroup.add(seg1);
 
@@ -302,7 +302,7 @@ export class GoatRig {
       seg2Pivot.rotation.z = -side * 0.1;
       hornGroup.add(seg2Pivot);
 
-      const seg2 = new THREE.Mesh(assets.hornSeg2Geo, this.darkMat);
+      const seg2 = new THREE.Mesh(assets.hornSeg2Geo, darkMat);
       seg2.position.set(0, 0.085, 0);
       seg2Pivot.add(seg2);
 
@@ -312,7 +312,7 @@ export class GoatRig {
       tipPivot.rotation.z = -side * 0.08;
       seg2Pivot.add(tipPivot);
 
-      const tip = new THREE.Mesh(assets.hornTipGeo, this.darkMat);
+      const tip = new THREE.Mesh(assets.hornTipGeo, darkMat);
       tip.position.set(0, 0.06, 0);
       tipPivot.add(tip);
 
@@ -340,12 +340,11 @@ export class GoatRig {
       y: number;
       z: number;
       isFront: boolean;
-      isLeft: boolean;
     }> = [
-      { x: -0.2, y: -0.14, z: -0.34, isFront: true, isLeft: true },
-      { x: 0.2, y: -0.14, z: -0.34, isFront: true, isLeft: false },
-      { x: -0.2, y: -0.12, z: 0.36, isFront: false, isLeft: true },
-      { x: 0.2, y: -0.12, z: 0.36, isFront: false, isLeft: false },
+      { x: -0.2, y: -0.14, z: -0.34, isFront: true },
+      { x: 0.2, y: -0.14, z: -0.34, isFront: true },
+      { x: -0.2, y: -0.12, z: 0.36, isFront: false },
+      { x: 0.2, y: -0.12, z: 0.36, isFront: false },
     ];
 
     const upperLen = 0.42;
@@ -375,7 +374,7 @@ export class GoatRig {
       lower.add(lowerMesh);
 
       // Split cloven black hoof
-      const hoof = new THREE.Mesh(assets.hoofGeo, this.darkMat);
+      const hoof = new THREE.Mesh(assets.hoofGeo, darkMat);
       hoof.position.set(0, -lowerLen, -0.02);
       lower.add(hoof);
 
@@ -383,12 +382,10 @@ export class GoatRig {
         hip,
         upper,
         lower,
-        hoof,
         upperLen,
         lowerLen,
         hipLocalOffset: new THREE.Vector3(spec.x, spec.y, spec.z),
         isFront: spec.isFront,
-        isLeft: spec.isLeft,
       });
     }
   }

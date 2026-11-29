@@ -8,7 +8,6 @@ export enum SurfaceType {
 }
 
 export interface SurfaceConfig {
-  id: SurfaceType;
   name: string;
   colorHex: string;
   /** Lateral grip multiplier (1 = sharp carving, lower = wide drift) */
@@ -19,18 +18,12 @@ export interface SurfaceConfig {
   downhillSlideBoost: number;
   /** Rolling/hoof drag when coasting */
   drag: number;
-  /** Max slope angle (degrees) before losing traction while upright */
-  maxUprightSlopeDeg: number;
-  /** Max slope angle (degrees) while crouched/pumping or carrying lateral momentum */
-  maxCrouchSlopeDeg: number;
   /** Jump impulse multiplier */
   jumpMul: number;
   /** Landing speed retention (higher = smoother energy transfer) */
   landingRetention: number;
   /** Pebble/dust particle color */
   particleColor: number;
-  /** Particle spawn intensity */
-  particleIntensity: number;
 }
 
 export type InputDevice = 'keyboard' | 'gamepad' | 'touch';
@@ -61,6 +54,7 @@ export interface InputState {
   mapToggleJustPressed: boolean;
   hazardTriggerJustPressed: boolean;
   screenshotJustPressed: boolean;
+  confirmJustPressed: boolean;
 }
 
 export interface GoatPhysicsSnapshot {
@@ -76,7 +70,6 @@ export interface GoatPhysicsSnapshot {
   pumpBoostFlash: number; // 0..1 visual indicator of landing pump boost
   pumpingNow: boolean;
   pumpReady: boolean;
-  lastPumpGainKmh: number;
   slopeDeg: number;
   surface: SurfaceType;
   groundNormal: THREE.Vector3;
@@ -108,13 +101,11 @@ export interface GhostSample {
   ux: number;
   uy: number;
   uz: number;
-  crouch: number;
   grounded: boolean;
   gait: number;
 }
 
 export interface GhostRecording {
-  name: string;
   totalTime: number;
   splits: number[];
   samples: GhostSample[];
@@ -141,6 +132,40 @@ export interface CourseSplineSample {
   width: number;
   bankRad: number;
   surface: SurfaceType;
-  wallSide: -1 | 1; // which side has the towering vertical cliff wall
   hasGap: boolean;
+}
+
+export function createEmptySnapshot(): GoatPhysicsSnapshot {
+  return {
+    position: new THREE.Vector3(),
+    velocity: new THREE.Vector3(),
+    forward: new THREE.Vector3(0, 0, -1),
+    up: new THREE.Vector3(0, 1, 0),
+    speed: 0,
+    grounded: false,
+    crouching: false,
+    crouchAmount: 0,
+    jumpCharge: 0,
+    pumpBoostFlash: 0,
+    pumpingNow: false,
+    pumpReady: false,
+    slopeDeg: 0,
+    surface: SurfaceType.Turf,
+    groundNormal: new THREE.Vector3(0, 1, 0),
+    wallRunning: false,
+    wallNormal: new THREE.Vector3(),
+    wallSide: 0,
+    steerAngle: 0,
+    bailedOut: false,
+    bailTimer: 0,
+    outOfBounds: false,
+    airTime: 0,
+    gaitPhase: 0,
+    headbuttAnim: 0,
+    bleatAnim: 0,
+    apexBleatReady: false,
+    flipAngle: 0,
+    spinAngle: 0,
+    exposureHeight: 0,
+  };
 }

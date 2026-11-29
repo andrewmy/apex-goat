@@ -27,7 +27,6 @@ describe('GhostHerd', () => {
     const particles = makeStubParticles();
 
     const pb: GhostRecording = {
-      name: 'PB',
       totalTime: 2.0,
       splits: [2.0],
       samples: [
@@ -42,7 +41,6 @@ describe('GhostHerd', () => {
           ux: 0,
           uy: 1,
           uz: 0,
-          crouch: 0,
           grounded: true,
           gait: 0,
         },
@@ -57,7 +55,6 @@ describe('GhostHerd', () => {
           ux: 0,
           uy: 1,
           uz: 0,
-          crouch: 0,
           grounded: true,
           gait: 2,
         },
@@ -73,7 +70,6 @@ describe('GhostHerd', () => {
           ux: 0,
           uy: 1,
           uz: 0,
-          crouch: 0,
           grounded: true,
           gait: 2,
         },
@@ -88,7 +84,6 @@ describe('GhostHerd', () => {
           ux: 0,
           uy: 1,
           uz: 0,
-          crouch: 0,
           grounded: false,
           gait: 4,
         },
@@ -189,5 +184,87 @@ describe('GhostHerd', () => {
     expect(herd.getHerdProgress()[0]?.knocked).toBe(true);
     // Already-knocked goats are not counted again
     expect(herd.applyHazardWave(center, 1.0, new THREE.Vector3(1, 0, 0))).toBe(0);
+  });
+
+  it('restores lateralOffset on reset, culls fallen knocked goats, and offsets PB ghost along local up', () => {
+    const course = new AlpineCourse(new THREE.Scene());
+    const herd = new GhostHerd(new THREE.Scene(), course, { isMobile: true });
+    const particles = makeStubParticles();
+
+    herd.update(1 / 60, 0, true, null, particles);
+    const initialX = herd.getHerdProgress()[0].x;
+    const center = new THREE.Vector3(
+      herd.getHerdProgress()[0].x,
+      herd.getHerdProgress()[0].y + 0.8,
+      herd.getHerdProgress()[0].z,
+    );
+    // Repeatedly startle -> mutates lateralOffset
+    for (let i = 0; i < 4; i++) {
+      herd.startleNear(center, 5.0);
+      herd.update(0.6, 0.6 * (i + 1), false, null, particles);
+    }
+
+    // Knock goat 0 and simulate long fall -> should cull/hide below y < -260
+    const target = herd.getHerdProgress()[0];
+    herd.applyHazardWave(
+      new THREE.Vector3(target.x, target.y + 0.8, target.z),
+      3.0,
+      new THREE.Vector3(1, 0, 0),
+    );
+    for (let i = 0; i < 200; i++) {
+      herd.update(0.1, i * 0.1, true, null, particles);
+    }
+    const mates = (
+      herd as unknown as { herd: Array<{ rig: { root: THREE.Group }; culled: boolean }> }
+    ).herd;
+    expect(mates[0].culled).toBe(true);
+    expect(mates[0].rig.root.visible).toBe(false);
+
+    // Reset restores both visibility and original lateralOffset
+    herd.reset();
+    herd.update(1 / 60, 0, true, null, particles);
+    expect(mates[0].culled).toBe(false);
+    expect(mates[0].rig.root.visible).toBe(true);
+    expect(herd.getHerdProgress()[0].x).toBeCloseTo(initialX, 1);
+
+    // PB ghost with tilted up vector (0, 0, 1) offsets along local up, not world Y
+    const tiltedPb: GhostRecording = {
+      totalTime: 1.0,
+      splits: [1.0],
+      samples: [
+        {
+          t: 0,
+          px: 0,
+          py: 10,
+          pz: 0,
+          fx: 0,
+          fy: 1,
+          fz: 0,
+          ux: 0,
+          uy: 0,
+          uz: 1,
+          grounded: true,
+          gait: 0,
+        },
+        {
+          t: 1,
+          px: 0,
+          py: 10,
+          pz: 0,
+          fx: 0,
+          fy: 1,
+          fz: 0,
+          ux: 0,
+          uy: 0,
+          uz: 1,
+          grounded: true,
+          gait: 1,
+        },
+      ],
+    };
+    herd.update(1 / 60, 0.5, true, tiltedPb, particles);
+    const pbPos = herd.getPbGhostPosition()!;
+    expect(pbPos.y).toBeCloseTo(10, 3);
+    expect(pbPos.z).toBeCloseTo(-0.84, 3);
   });
 });

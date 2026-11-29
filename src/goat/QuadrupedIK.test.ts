@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import { describe, expect, it, vi } from 'vitest';
-import { GoatPhysicsSnapshot, SurfaceType } from '../types';
+import { createEmptySnapshot, GoatPhysicsSnapshot, SurfaceType } from '../types';
 import { CourseCollision } from '../world/AlpineCourse';
 import { GoatRig } from './GoatRig';
 import { HoofStepEvent, QuadrupedIK } from './QuadrupedIK';
@@ -20,37 +20,13 @@ function makeFlatFloorCourse(
 
 function makeSnapshot(overrides: Partial<GoatPhysicsSnapshot> = {}): GoatPhysicsSnapshot {
   return {
+    ...createEmptySnapshot(),
     position: new THREE.Vector3(0, 0.84, 0),
     velocity: new THREE.Vector3(0, 0, -15),
-    forward: new THREE.Vector3(0, 0, -1),
-    up: new THREE.Vector3(0, 1, 0),
     speed: 15,
     grounded: true,
-    crouching: false,
-    crouchAmount: 0,
-    jumpCharge: 0,
-    pumpBoostFlash: 0,
-    pumpingNow: false,
-    pumpReady: false,
-    lastPumpGainKmh: 0,
-    slopeDeg: 0,
     surface: SurfaceType.Scree,
-    groundNormal: new THREE.Vector3(0, 1, 0),
-    wallRunning: false,
     wallNormal: new THREE.Vector3(1, 0, 0),
-    wallSide: 0,
-    steerAngle: 0,
-    bailedOut: false,
-    bailTimer: 0,
-    outOfBounds: false,
-    airTime: 0,
-    gaitPhase: 0,
-    headbuttAnim: 0,
-    bleatAnim: 0,
-    apexBleatReady: false,
-    flipAngle: 0,
-    spinAngle: 0,
-    exposureHeight: 0,
     ...overrides,
   };
 }
@@ -122,5 +98,50 @@ describe('QuadrupedIK', () => {
       onStep,
     );
     assertAllJointRotationsFinite(rig);
+  });
+
+  it('handles collinear forward/up without NaN, tracks floor height with solved legs, and responds to wall-run/headbutt/bleat/rig toggles', () => {
+    const rig = new GoatRig();
+    const ik = new QuadrupedIK(rig, makeFlatFloorCourse());
+
+    // Collinear forward and up (e.g. vertical dive) must produce valid unit quaternion (no NaN)
+    ik.update(
+      1 / 60,
+      makeSnapshot({
+        forward: new THREE.Vector3(0, 1, 0),
+        up: new THREE.Vector3(0, 1, 0),
+        grounded: false,
+      }),
+    );
+    expect(Number.isFinite(rig.root.quaternion.x)).toBe(true);
+    expect(rig.root.quaternion.length()).toBeCloseTo(1, 4);
+    assertAllJointRotationsFinite(rig);
+
+    // Standing on flat y=0 floor: planted legs should bend non-trivially to reach the ground
+    ik.update(1 / 60, makeSnapshot({ speed: 0, gaitPhase: 0.75, crouchAmount: 0.5 }));
+    const bentLegs = rig.legs.filter((l) => Math.abs(l.lower.rotation.x) > 0.05);
+    expect(bentLegs.length).toBeGreaterThanOrEqual(2);
+
+    // Wall-running + headbutt + bleat poses stay finite and apply expected lean/neck lunge
+    ik.update(
+      1 / 60,
+      makeSnapshot({
+        grounded: false,
+        wallRunning: true,
+        wallSide: -1,
+        headbuttAnim: 0.8,
+        bleatAnim: 0.4,
+      }),
+    );
+    expect(rig.bodyPivot.rotation.z).toBeGreaterThan(0.2);
+    expect(rig.neckPivot.position.z).toBeLessThan(-0.5);
+    assertAllJointRotationsFinite(rig);
+
+    // GoatRig coat & first-person visibility helpers
+    rig.setCoatColors(0x112233, 0x445566);
+    rig.setFirstPersonMode(true);
+    expect(rig.goproMount.visible).toBe(false);
+    rig.setFirstPersonMode(false);
+    expect(rig.goproMount.visible).toBe(true);
   });
 });

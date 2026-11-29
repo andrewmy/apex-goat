@@ -50,6 +50,7 @@ export class OnboardingPointers {
       this.items.set(id, el);
       el.addEventListener('click', () => {
         this.dismiss(id);
+        el.blur();
       });
     });
 

@@ -53,6 +53,7 @@ const HAZARD_COOLDOWN_SEC = 8.0;
  */
 export class AlpineHazard {
   private readonly course: AlpineCourse;
+  private readonly rng: () => number;
   private readonly boulderMesh: THREE.InstancedMesh;
   private readonly cloudMesh: THREE.InstancedMesh;
   private readonly cloudMat: THREE.MeshStandardMaterial;
@@ -77,10 +78,12 @@ export class AlpineHazard {
   private readonly _ray = new THREE.Ray();
   private readonly _down = new THREE.Vector3(0, -1, 0);
   private readonly _rayOrigin = new THREE.Vector3();
+  private readonly _prevPos = new THREE.Vector3();
   private readonly _samplePos = new THREE.Vector3();
   private readonly _sampleTan = new THREE.Vector3();
   private readonly _sampleRight = new THREE.Vector3();
   private readonly _sampleUp = new THREE.Vector3();
+  private readonly _sampleInfo = { width: 0, surface: SurfaceType.Granite, hasGap: false };
   private readonly _impulseDir = new THREE.Vector3();
   private readonly _impactDir = new THREE.Vector3();
   private readonly _color = new THREE.Color();
@@ -95,8 +98,13 @@ export class AlpineHazard {
     herdKnockedCount: 0,
   };
 
-  constructor(scene: THREE.Scene, course: AlpineCourse, options?: { isMobile?: boolean }) {
+  constructor(
+    scene: THREE.Scene,
+    course: AlpineCourse,
+    options?: { isMobile?: boolean; rng?: () => number },
+  ) {
     this.course = course;
+    this.rng = options?.rng ?? Math.random;
     const isMobile = options?.isMobile ?? false;
     this.boulderCount = isMobile ? 12 : 24;
     this.puffCount = isMobile ? 16 : 32;
@@ -236,7 +244,7 @@ export class AlpineHazard {
     for (let i = 0; i < this.boulderCount; i++) {
       const b = this.boulders[i];
       const frac = i / Math.max(1, this.boulderCount - 1);
-      const tOffset = (frac - 0.35) * 0.026 + (Math.random() - 0.5) * 0.006;
+      const tOffset = (frac - 0.35) * 0.026 + (this.rng() - 0.5) * 0.006;
       const spawnT = THREE.MathUtils.clamp(baseSpawnT + tOffset, 0.015, this.course.finishT - 0.01);
 
       const info = this.course.getInterpolatedSampleAt(
@@ -245,48 +253,48 @@ export class AlpineHazard {
         this._sampleTan,
         this._sampleRight,
         this._sampleUp,
+        this._sampleInfo,
       );
-      const sample = this.course.getSampleAt(spawnT);
-      const wallSide = sample.wallSide; // -1 = cliff wall on left, +1 = cliff wall on right
+      const wallSide = -1; // inner cliff wall sits on the left (-right) side of the course
 
       // Perch boulders up the inner cliff face so they visibly fracture & tumble across the track
-      const lateralWallDist = info.width * 0.52 + 2.5 + Math.random() * 5.5;
-      const cliffHeight = 7.0 + Math.random() * 14.0;
+      const lateralWallDist = info.width * 0.52 + 2.5 + this.rng() * 5.5;
+      const cliffHeight = 7.0 + this.rng() * 14.0;
       b.pos
         .copy(this._samplePos)
         .addScaledVector(this._sampleRight, wallSide * lateralWallDist)
         .addScaledVector(THREE.Object3D.DEFAULT_UP, cliffHeight);
 
       // Cascade downslope + across corridor toward outer drop-off (~26-36 m/s)
-      const acrossSpeed = 12.5 + Math.random() * 9.5;
-      const downSpeed = 19.0 + Math.random() * 11.5;
+      const acrossSpeed = 12.5 + this.rng() * 9.5;
+      const downSpeed = 19.0 + this.rng() * 11.5;
       b.vel
         .copy(this._sampleTan)
         .multiplyScalar(downSpeed)
         .addScaledVector(this._sampleRight, -wallSide * acrossSpeed);
-      b.vel.y -= 4.0 + Math.random() * 5.0;
+      b.vel.y -= 4.0 + this.rng() * 5.0;
 
-      b.radius = isAvalanche ? 0.95 + Math.random() * 1.15 : 0.78 + Math.random() * 1.05;
+      b.radius = isAvalanche ? 0.95 + this.rng() * 1.15 : 0.78 + this.rng() * 1.05;
       b.scale.set(
-        b.radius * (0.85 + Math.random() * 0.4),
-        b.radius * (isAvalanche ? 0.58 + Math.random() * 0.32 : 0.75 + Math.random() * 0.42),
-        b.radius * (0.85 + Math.random() * 0.4),
+        b.radius * (0.85 + this.rng() * 0.4),
+        b.radius * (isAvalanche ? 0.58 + this.rng() * 0.32 : 0.75 + this.rng() * 0.42),
+        b.radius * (0.85 + this.rng() * 0.4),
       );
-      b.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
-      b.rotVel.set((Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9);
-      b.delay = frac * 0.95 + Math.random() * 0.2;
-      b.puffTimer = Math.random() * 0.14;
+      b.rot.set(this.rng() * 6, this.rng() * 6, this.rng() * 6);
+      b.rotVel.set((this.rng() - 0.5) * 9, (this.rng() - 0.5) * 9, (this.rng() - 0.5) * 9);
+      b.delay = frac * 0.95 + this.rng() * 0.2;
+      b.puffTimer = this.rng() * 0.14;
       b.bounceCooldown = 0;
       b.active = true;
 
       if (isAvalanche) {
         this._color
           .setHex(i % 3 === 0 ? 0xc8e7ff : 0xf2f8ff)
-          .offsetHSL(0, 0, (Math.random() - 0.5) * 0.06);
+          .offsetHSL(0, 0, (this.rng() - 0.5) * 0.06);
       } else {
         this._color
           .setHex(i % 2 === 0 ? 0x8d867a : 0x5c6068)
-          .offsetHSL(0, 0, (Math.random() - 0.5) * 0.1);
+          .offsetHSL(0, 0, (this.rng() - 0.5) * 0.1);
       }
       this.boulderMesh.setColorAt(i, this._color);
       this.boulderMesh.setMatrixAt(i, this._zeroMat);
@@ -334,45 +342,50 @@ export class AlpineHazard {
     const particleSurf = isAvalanche ? SurfaceType.Snow : SurfaceType.Scree;
 
     let anyBoulderAlive = false;
+    let allBouldersSpawned = true;
     let closestDistSq = Infinity;
     let maxSpeedSq = 0;
 
     for (let i = 0; i < this.boulderCount; i++) {
       const b = this.boulders[i];
       if (!b.active) {
-        this.boulderMesh.setMatrixAt(i, this._zeroMat);
         continue;
       }
 
       if (b.delay > 0) {
         b.delay -= dt;
         anyBoulderAlive = true;
-        this.boulderMesh.setMatrixAt(i, this._zeroMat);
+        allBouldersSpawned = false;
         continue;
       }
 
       b.bounceCooldown = Math.max(0, b.bounceCooldown - dt);
+      this._prevPos.copy(b.pos);
       b.vel.y -= 26.0 * dt;
       b.pos.addScaledVector(b.vel, dt);
 
-      // BVH terrain collision + lively boulder bounce
-      this._rayOrigin.set(b.pos.x, b.pos.y + b.radius + 1.8, b.pos.z);
-      this._ray.set(this._rayOrigin, this._down);
-      const hit = this.course.bvh.raycastFirst(this._ray, THREE.FrontSide);
-      if (hit && hit.face && hit.distance <= b.radius * 2.0 + 1.8) {
-        const minY = hit.point.y + b.radius * 0.72;
-        if (b.pos.y < minY) {
-          b.pos.y = minY;
-          const vn = b.vel.dot(hit.face.normal);
-          if (vn < 0) {
-            const restitution = isAvalanche ? 0.28 : 0.44;
-            b.vel.addScaledVector(hit.face.normal, -(1 + restitution) * vn);
-            // Keep cascading strongly downhill along slope
-            b.vel.multiplyScalar(0.95);
-            if (b.bounceCooldown <= 0 && Math.abs(vn) > 3.5) {
-              b.bounceCooldown = 0.22;
-              particles.emitBurst(b.pos, b.vel, particleSurf, isAvalanche ? 4 : 5);
-              this.spawnCloudPuff(b.pos, b.vel, isAvalanche);
+      // BVH terrain collision + lively boulder bounce (cast from prevPos so fast falls never tunnel)
+      if (b.pos.y > -160) {
+        const rayTopY = Math.max(this._prevPos.y, b.pos.y) + b.radius + 1.8;
+        const maxReach = Math.abs(this._prevPos.y - b.pos.y) + b.radius * 2.0 + 1.8;
+        this._rayOrigin.set(b.pos.x, rayTopY, b.pos.z);
+        this._ray.set(this._rayOrigin, this._down);
+        const hit = this.course.bvh.raycastFirst(this._ray, THREE.FrontSide);
+        if (hit && hit.face && hit.distance <= maxReach) {
+          const minY = hit.point.y + b.radius * 0.72;
+          if (b.pos.y < minY) {
+            b.pos.y = minY;
+            const vn = b.vel.dot(hit.face.normal);
+            if (vn < 0) {
+              const restitution = isAvalanche ? 0.28 : 0.44;
+              b.vel.addScaledVector(hit.face.normal, -(1 + restitution) * vn);
+              // Keep cascading strongly downhill along slope
+              b.vel.multiplyScalar(0.95);
+              if (b.bounceCooldown <= 0 && Math.abs(vn) > 3.5) {
+                b.bounceCooldown = 0.22;
+                particles.emitBurst(b.pos, b.vel, particleSurf, isAvalanche ? 4 : 5);
+                this.spawnCloudPuff(b.pos, b.vel, isAvalanche);
+              }
             }
           }
         }
@@ -411,10 +424,25 @@ export class AlpineHazard {
       const spdSq = b.vel.lengthSq();
       if (spdSq > maxSpeedSq) maxSpeedSq = spdSq;
 
-      // Player sphere collision & close-dodge detection
-      const dx = playerPos.x - b.pos.x;
-      const dy = playerPos.y - b.pos.y;
-      const dz = playerPos.z - b.pos.z;
+      // Swept segment-to-player closest point (prevents high-speed boulders from tunneling at 30-60fps!)
+      const sx = b.pos.x - this._prevPos.x;
+      const sy = b.pos.y - this._prevPos.y;
+      const sz = b.pos.z - this._prevPos.z;
+      const segLenSq = sx * sx + sy * sy + sz * sz;
+      let segT = 1;
+      if (segLenSq > 1e-6) {
+        segT = THREE.MathUtils.clamp(
+          ((playerPos.x - this._prevPos.x) * sx +
+            (playerPos.y - this._prevPos.y) * sy +
+            (playerPos.z - this._prevPos.z) * sz) /
+            segLenSq,
+          0,
+          1,
+        );
+      }
+      const dx = playerPos.x - (this._prevPos.x + sx * segT);
+      const dy = playerPos.y - (this._prevPos.y + sy * segT);
+      const dz = playerPos.z - (this._prevPos.z + sz * segT);
       const dSq = dx * dx + dy * dy + dz * dz;
       if (dSq < closestDistSq) closestDistSq = dSq;
 
@@ -450,7 +478,6 @@ export class AlpineHazard {
     for (let i = 0; i < this.puffCount; i++) {
       const p = this.puffs[i];
       if (!p.active) {
-        this.cloudMesh.setMatrixAt(i, this._zeroMat);
         continue;
       }
 
@@ -483,8 +510,9 @@ export class AlpineHazard {
     res.proximity = closestDist < 48 ? THREE.MathUtils.clamp(1 - closestDist / 48, 0, 1) : 0;
     res.speedKmh = Math.round(Math.sqrt(maxSpeedSq) * 3.6);
 
-    // Award SLIDE DODGE once the player survives a close brush and the slide moves past!
+    // Award SLIDE DODGE once all boulders have spawned and the player clears the slide!
     if (
+      allBouldersSpawned &&
       this.playerNearMissed &&
       !this.playerHitThisHazard &&
       !this.dodgeAwarded &&
@@ -511,19 +539,19 @@ export class AlpineHazard {
     this.puffCursor = (this.puffCursor + 1) % this.puffCount;
     p.active = true;
     p.age = 0;
-    p.life = isAvalanche ? 1.5 + Math.random() * 0.7 : 1.3 + Math.random() * 0.65;
+    p.life = isAvalanche ? 1.5 + this.rng() * 0.7 : 1.3 + this.rng() * 0.65;
     p.startScale = isAvalanche ? 1.2 : 0.95;
-    p.endScale = isAvalanche ? 4.4 + Math.random() * 1.4 : 3.4 + Math.random() * 1.1;
+    p.endScale = isAvalanche ? 4.4 + this.rng() * 1.4 : 3.4 + this.rng() * 1.1;
     p.pos.set(
-      origin.x + (Math.random() - 0.5) * 1.6,
-      origin.y + Math.random() * 0.8,
-      origin.z + (Math.random() - 0.5) * 1.6,
+      origin.x + (this.rng() - 0.5) * 1.6,
+      origin.y + this.rng() * 0.8,
+      origin.z + (this.rng() - 0.5) * 1.6,
     );
     p.vel.set(
-      vel.x * 0.25 + (Math.random() - 0.5) * 2.4,
-      0.8 + Math.random() * 1.6,
-      vel.z * 0.25 + (Math.random() - 0.5) * 2.4,
+      vel.x * 0.25 + (this.rng() - 0.5) * 2.4,
+      0.8 + this.rng() * 1.6,
+      vel.z * 0.25 + (this.rng() - 0.5) * 2.4,
     );
-    p.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    p.rot.set(this.rng() * 6, this.rng() * 6, this.rng() * 6);
   }
 }

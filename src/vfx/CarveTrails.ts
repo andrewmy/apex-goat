@@ -343,44 +343,40 @@ export class CarveTrails {
     this.slotBaseAlpha[q] = a;
 
     const vBase = q * 4;
-    const p = this.positions;
-    const c = this.colors;
+    this.writeVertex(vBase, prev.leftX, prev.leftY, prev.leftZ, prev.r, prev.g, prev.b, prev.a);
+    this.writeVertex(
+      vBase + 1,
+      prev.rightX,
+      prev.rightY,
+      prev.rightZ,
+      prev.r,
+      prev.g,
+      prev.b,
+      prev.a,
+    );
+    this.writeVertex(vBase + 2, lx, ly, lz, r, g, b, a);
+    this.writeVertex(vBase + 3, rx, ry, rz, r, g, b, a);
+  }
 
-    // v0: prev left
-    p[(vBase + 0) * 3] = prev.leftX;
-    p[(vBase + 0) * 3 + 1] = prev.leftY;
-    p[(vBase + 0) * 3 + 2] = prev.leftZ;
-    c[(vBase + 0) * 4] = prev.r;
-    c[(vBase + 0) * 4 + 1] = prev.g;
-    c[(vBase + 0) * 4 + 2] = prev.b;
-    c[(vBase + 0) * 4 + 3] = prev.a;
-
-    // v1: prev right
-    p[(vBase + 1) * 3] = prev.rightX;
-    p[(vBase + 1) * 3 + 1] = prev.rightY;
-    p[(vBase + 1) * 3 + 2] = prev.rightZ;
-    c[(vBase + 1) * 4] = prev.r;
-    c[(vBase + 1) * 4 + 1] = prev.g;
-    c[(vBase + 1) * 4 + 2] = prev.b;
-    c[(vBase + 1) * 4 + 3] = prev.a;
-
-    // v2: curr left
-    p[(vBase + 2) * 3] = lx;
-    p[(vBase + 2) * 3 + 1] = ly;
-    p[(vBase + 2) * 3 + 2] = lz;
-    c[(vBase + 2) * 4] = r;
-    c[(vBase + 2) * 4 + 1] = g;
-    c[(vBase + 2) * 4 + 2] = b;
-    c[(vBase + 2) * 4 + 3] = a;
-
-    // v3: curr right
-    p[(vBase + 3) * 3] = rx;
-    p[(vBase + 3) * 3 + 1] = ry;
-    p[(vBase + 3) * 3 + 2] = rz;
-    c[(vBase + 3) * 4] = r;
-    c[(vBase + 3) * 4 + 1] = g;
-    c[(vBase + 3) * 4 + 2] = b;
-    c[(vBase + 3) * 4 + 3] = a;
+  private writeVertex(
+    vIdx: number,
+    x: number,
+    y: number,
+    z: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+  ): void {
+    const pi = vIdx * 3;
+    const ci = vIdx * 4;
+    this.positions[pi] = x;
+    this.positions[pi + 1] = y;
+    this.positions[pi + 2] = z;
+    this.colors[ci] = r;
+    this.colors[ci + 1] = g;
+    this.colors[ci + 2] = b;
+    this.colors[ci + 3] = a;
   }
 
   private collapseQuad(q: number): void {

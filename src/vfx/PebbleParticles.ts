@@ -23,7 +23,10 @@ export class PebbleParticles {
   private readonly particles: Particle[] = [];
   private readonly mesh: THREE.InstancedMesh;
   private readonly dummy = new THREE.Object3D();
+  private readonly zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
+  private readonly baseColor = new THREE.Color();
   private cursor = 0;
+  private activeCount = 0;
 
   constructor(scene: THREE.Scene) {
     const geo = new THREE.DodecahedronGeometry(0.11, 0);
@@ -36,7 +39,6 @@ export class PebbleParticles {
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.frustumCulled = false;
 
-    const zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
     const defaultCol = new THREE.Color(0x9a958c);
 
     for (let i = 0; i < this.maxParticles; i++) {
@@ -51,11 +53,23 @@ export class PebbleParticles {
         life: 1,
         color: defaultCol.clone(),
       });
-      this.mesh.setMatrixAt(i, zeroMat);
+      this.mesh.setMatrixAt(i, this.zeroMat);
       this.mesh.setColorAt(i, defaultCol);
     }
 
     scene.add(this.mesh);
+  }
+
+  public reset(): void {
+    if (this.activeCount === 0) return;
+    for (let i = 0; i < this.maxParticles; i++) {
+      if (!this.particles[i].active) continue;
+      this.particles[i].active = false;
+      this.mesh.setMatrixAt(i, this.zeroMat);
+    }
+    this.activeCount = 0;
+    this.cursor = 0;
+    this.mesh.instanceMatrix.needsUpdate = true;
   }
 
   public emitBurst(
@@ -65,12 +79,16 @@ export class PebbleParticles {
     count: number,
   ): void {
     const cfg = getSurfaceConfig(surface);
-    const baseColor = new THREE.Color(cfg.particleColor);
+    this.baseColor.setHex(cfg.particleColor);
 
     for (let i = 0; i < count; i++) {
-      const p = this.particles[this.cursor];
-      this.cursor = (this.cursor + 1) % this.maxParticles;
+      const idx = this.cursor;
+      const p = this.particles[idx];
+      this.cursor = (idx + 1) % this.maxParticles;
 
+      if (!p.active) {
+        this.activeCount++;
+      }
       p.active = true;
       p.age = 0;
       p.life = 0.45 + Math.random() * 0.55;
@@ -91,8 +109,8 @@ export class PebbleParticles {
         (Math.random() - 0.5) * 14,
         (Math.random() - 0.5) * 14,
       );
-      p.color.copy(baseColor).offsetHSL(0, 0, (Math.random() - 0.5) * 0.14);
-      this.mesh.setColorAt(this.cursor === 0 ? this.maxParticles - 1 : this.cursor - 1, p.color);
+      p.color.copy(this.baseColor).offsetHSL(0, 0, (Math.random() - 0.5) * 0.14);
+      this.mesh.setColorAt(idx, p.color);
     }
     if (this.mesh.instanceColor) {
       this.mesh.instanceColor.needsUpdate = true;
@@ -100,21 +118,21 @@ export class PebbleParticles {
   }
 
   public update(dt: number): void {
-    let anyChanged = false;
+    if (this.activeCount === 0) return;
+
+    let alive = 0;
     for (let i = 0; i < this.maxParticles; i++) {
       const p = this.particles[i];
       if (!p.active) continue;
 
-      anyChanged = true;
       p.age += dt;
       if (p.age >= p.life) {
         p.active = false;
-        this.dummy.scale.set(0, 0, 0);
-        this.dummy.updateMatrix();
-        this.mesh.setMatrixAt(i, this.dummy.matrix);
+        this.mesh.setMatrixAt(i, this.zeroMat);
         continue;
       }
 
+      alive++;
       p.vel.y -= 22.0 * dt;
       p.pos.addScaledVector(p.vel, dt);
       p.rot.x += p.rotVel.x * dt;
@@ -130,8 +148,7 @@ export class PebbleParticles {
       this.mesh.setMatrixAt(i, this.dummy.matrix);
     }
 
-    if (anyChanged) {
-      this.mesh.instanceMatrix.needsUpdate = true;
-    }
+    this.activeCount = alive;
+    this.mesh.instanceMatrix.needsUpdate = true;
   }
 }

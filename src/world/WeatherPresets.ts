@@ -6,7 +6,6 @@ export interface ScenePreset {
   shortLabel: string;
   clock: string;
   icon: string;
-  swatch: string;
   sceneBg: number;
   skyTop: number;
   skyMid: number;
@@ -36,7 +35,6 @@ export const SCENE_PRESETS: readonly ScenePreset[] = [
     shortLabel: 'MORNING',
     clock: '08:30',
     icon: '🌅',
-    swatch: '#93c9f2',
     sceneBg: 0x7dbbe8,
     skyTop: 0x184b9c,
     skyMid: 0x7dbbe8,
@@ -62,7 +60,6 @@ export const SCENE_PRESETS: readonly ScenePreset[] = [
     shortLabel: 'NOON',
     clock: '13:30',
     icon: '☀',
-    swatch: '#5aa4e6',
     sceneBg: 0x5da4e8,
     skyTop: 0x114494,
     skyMid: 0x5aa4e6,
@@ -88,7 +85,6 @@ export const SCENE_PRESETS: readonly ScenePreset[] = [
     shortLabel: 'ALPENGLOW',
     clock: '17:45',
     icon: '🌇',
-    swatch: '#f59d6e',
     sceneBg: 0x7e547a,
     skyTop: 0x191f4a,
     skyMid: 0x7e547a,
@@ -114,7 +110,6 @@ export const SCENE_PRESETS: readonly ScenePreset[] = [
     shortLabel: 'SQUALL',
     clock: '14:45',
     icon: '❄',
-    swatch: '#9aaab8',
     sceneBg: 0x7d8d9e,
     skyTop: 0x3c4857,
     skyMid: 0x6b7a8c,

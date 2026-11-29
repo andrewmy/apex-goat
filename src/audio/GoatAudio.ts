@@ -1,11 +1,13 @@
 import { GoatPhysicsSnapshot, SurfaceType } from '../types';
 
+const MIN_EXP_GAIN = 0.001;
+
 /**
  * Zero-asset procedural Web Audio synthesizer:
  * - Crisp material-aware hoof-clack impulse grains fired by actual IK foot plants
  * - Dynamic high-altitude wind roar scaling with speed + cliff-edge exposure
  * - Loose scree / snow sliding hiss bed
- * - Slope-pump boost whoosh, checkpoint chime, and cheeky goat bleat!
+ * - Slope-pump boost whoosh, checkpoint chime, rockslide roar, and cheeky goat bleats!
  */
 export class GoatAudio {
   private static readonly MUTE_STORAGE_KEY = 'apex-goat-audio-muted-v1';
@@ -18,11 +20,18 @@ export class GoatAudio {
   private slideGain: GainNode | null = null;
   private slideFilter: BiquadFilterNode | null = null;
   private masterGain: GainNode | null = null;
+  private canyonEchoIn: GainNode | null = null;
   private initialized = false;
   private muted = false;
   private paused = false;
   private stormIntensity = 0;
   private windDuckUntil = 0;
+
+  private readonly onGestureResume = (): void => {
+    if (this.ctx && !this.paused && this.ctx.state !== 'running') {
+      this.ctx.resume().catch(() => {});
+    }
+  };
 
   constructor() {
     try {
@@ -31,20 +40,27 @@ export class GoatAudio {
       this.muted = false;
     }
 
-    // Ensure any tap, click, or keypress unlocks/resumes Web Audio (including iOS 'interrupted' state)
-    const resumeOnGesture = () => {
-      if (this.ctx && this.ctx.state !== 'running') {
-        this.ctx.resume().catch(() => {});
-      }
-    };
-    window.addEventListener('pointerdown', resumeOnGesture);
-    window.addEventListener('touchend', resumeOnGesture);
-    window.addEventListener('keydown', resumeOnGesture);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', this.onGestureResume);
+      window.addEventListener('touchend', this.onGestureResume);
+      window.addEventListener('keydown', this.onGestureResume);
+    }
+  }
+
+  public dispose(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.onGestureResume);
+      window.removeEventListener('touchend', this.onGestureResume);
+      window.removeEventListener('keydown', this.onGestureResume);
+    }
+    if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    }
   }
 
   public unlock(): void {
     if (this.initialized) {
-      if (this.ctx && this.ctx.state !== 'running') {
+      if (this.ctx && !this.paused && this.ctx.state !== 'running') {
         this.ctx.resume().catch(() => {});
       }
       return;
@@ -52,59 +68,94 @@ export class GoatAudio {
 
     const AudioCtx =
       window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
-    this.ctx = new AudioCtx();
-    this.masterGain = this.ctx.createGain();
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx();
+    } catch {
+      return;
+    }
+    this.ctx = ctx;
+
+    this.masterGain = ctx.createGain();
     this.masterGain.gain.value = this.muted || this.paused ? 0.0 : GoatAudio.BASE_GAIN;
-    this.masterGain.connect(this.ctx.destination);
+    this.masterGain.connect(ctx.destination);
 
     // Pre-generate 2 seconds of white noise for wind, scree, and clacks
-    const sr = this.ctx.sampleRate;
-    this.noiseBuffer = this.ctx.createBuffer(1, sr * 2, sr);
+    const sr = ctx.sampleRate;
+    this.noiseBuffer = ctx.createBuffer(1, sr * 2, sr);
     const data = this.noiseBuffer.getChannelData(0);
     for (let i = 0; i < data.length; i++) {
       data[i] = Math.random() * 2 - 1;
     }
 
     // Continuous alpine wind rush layer
-    const windSrc = this.ctx.createBufferSource();
+    const windSrc = ctx.createBufferSource();
     windSrc.buffer = this.noiseBuffer;
     windSrc.loop = true;
-
-    this.windFilter = this.ctx.createBiquadFilter();
+    this.windFilter = ctx.createBiquadFilter();
     this.windFilter.type = 'bandpass';
     this.windFilter.frequency.value = 320;
     this.windFilter.Q.value = 0.9;
-
-    this.windGain = this.ctx.createGain();
+    this.windGain = ctx.createGain();
     this.windGain.gain.value = 0.0;
-
     windSrc.connect(this.windFilter);
     this.windFilter.connect(this.windGain);
     this.windGain.connect(this.masterGain);
     windSrc.start();
 
     // Continuous scree gravel / snow surf grain bed
-    const slideSrc = this.ctx.createBufferSource();
+    const slideSrc = ctx.createBufferSource();
     slideSrc.buffer = this.noiseBuffer;
     slideSrc.loop = true;
-
-    this.slideFilter = this.ctx.createBiquadFilter();
+    this.slideFilter = ctx.createBiquadFilter();
     this.slideFilter.type = 'bandpass';
     this.slideFilter.frequency.value = 1800;
     this.slideFilter.Q.value = 1.4;
-
-    this.slideGain = this.ctx.createGain();
+    this.slideGain = ctx.createGain();
     this.slideGain.gain.value = 0.0;
-
     slideSrc.connect(this.slideFilter);
     this.slideFilter.connect(this.slideGain);
     this.slideGain.connect(this.masterGain);
     slideSrc.start();
 
+    // Shared 3-tap alpine canyon echo bus (allocated once instead of per Apex Bleat!)
+    this.canyonEchoIn = ctx.createGain();
+    this.canyonEchoIn.gain.value = 1.0;
+    const echoTimes = [0.24, 0.52, 0.82];
+    const echoGains = [0.46, 0.25, 0.12];
+    for (let i = 0; i < echoTimes.length; i++) {
+      const delay = ctx.createDelay(1.2);
+      delay.delayTime.value = echoTimes[i];
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 1800 - i * 420;
+      const eGain = ctx.createGain();
+      eGain.gain.value = echoGains[i];
+      this.canyonEchoIn.connect(delay);
+      delay.connect(lp);
+      lp.connect(eGain);
+      eGain.connect(this.masterGain);
+    }
+
+    if (!this.paused && ctx.state !== 'running') {
+      ctx.resume().catch(() => {});
+    }
+
     this.initialized = true;
+  }
+
+  private canPlay(): boolean {
+    return (
+      this.initialized &&
+      !this.muted &&
+      !this.paused &&
+      this.ctx !== null &&
+      this.masterGain !== null &&
+      this.ctx.state === 'running'
+    );
   }
 
   private updateMasterGain(): void {
@@ -136,6 +187,12 @@ export class GoatAudio {
   public setPaused(paused: boolean): void {
     this.paused = paused;
     this.updateMasterGain();
+    if (!this.ctx) return;
+    if (paused && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    } else if (!paused && this.ctx.state !== 'running') {
+      this.ctx.resume().catch(() => {});
+    }
   }
 
   public setStormIntensity(intensity: number): void {
@@ -144,7 +201,7 @@ export class GoatAudio {
 
   public updateContinuous(snap: GoatPhysicsSnapshot): void {
     if (
-      !this.initialized ||
+      !this.canPlay() ||
       !this.ctx ||
       !this.windGain ||
       !this.windFilter ||
@@ -156,8 +213,6 @@ export class GoatAudio {
     const now = this.ctx.currentTime;
     const speedNorm = Math.min(1, snap.speed / 36);
     const exposureNorm = Math.min(1, snap.exposureHeight / 120);
-    // Alpine wind swells with speed, sheer cliff drop exposure, big airs, and squall weather
-    // (kept balanced + ducked briefly during bleats so vocals & hoof clacks cut through!)
     const duckMul = now < this.windDuckUntil ? 0.42 : 1.0;
     const airBonus = snap.grounded ? 0 : 0.08;
     const stormBed = this.stormIntensity * 0.135;
@@ -168,7 +223,6 @@ export class GoatAudio {
     this.windGain.gain.setTargetAtTime(targetWindVol, now, 0.05);
     this.windFilter.frequency.setTargetAtTime(targetWindFreq, now, 0.06);
 
-    // Scree gravel surf / snow slide hiss
     let slideVol = 0;
     let slideFreq = 1800;
     if (snap.grounded && snap.speed > 5) {
@@ -187,222 +241,275 @@ export class GoatAudio {
     this.slideFilter.frequency.setTargetAtTime(slideFreq, now, 0.05);
   }
 
-  /** Crisp material-aware hoof-clack impulse triggered directly by IK footfalls! */
-  public playHoofClack(surface: SurfaceType, intensity: number): void {
-    if (!this.initialized || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
-    const now = this.ctx.currentTime;
+  private playTone(opts: {
+    type: OscillatorType;
+    startFreq: number;
+    endFreq?: number;
+    gain: number;
+    duration: number;
+    delay?: number;
+    lowpassFreq?: number;
+  }): void {
+    if (!this.canPlay() || !this.ctx || !this.masterGain) return;
+    const t0 = this.ctx.currentTime + (opts.delay ?? 0);
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = opts.type;
+    osc.frequency.setValueAtTime(Math.max(20, opts.startFreq), t0);
+    if (opts.endFreq !== undefined) {
+      osc.frequency.exponentialRampToValueAtTime(
+        Math.max(20, opts.endFreq),
+        t0 + opts.duration * 0.9,
+      );
+    }
+    gain.gain.setValueAtTime(Math.max(MIN_EXP_GAIN, opts.gain), t0);
+    gain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, t0 + opts.duration);
 
+    if (opts.lowpassFreq !== undefined) {
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = opts.lowpassFreq;
+      osc.connect(lp);
+      lp.connect(gain);
+      osc.addEventListener(
+        'ended',
+        () => {
+          osc.disconnect();
+          lp.disconnect();
+          gain.disconnect();
+        },
+        { once: true },
+      );
+    } else {
+      osc.connect(gain);
+      osc.addEventListener(
+        'ended',
+        () => {
+          osc.disconnect();
+          gain.disconnect();
+        },
+        { once: true },
+      );
+    }
+    gain.connect(this.masterGain);
+    osc.start(t0);
+    osc.stop(t0 + opts.duration + 0.02);
+  }
+
+  private playArpeggio(
+    notes: readonly number[],
+    stepSec: number,
+    gain: number,
+    duration: number,
+  ): void {
+    if (!this.canPlay()) return;
+    for (let i = 0; i < notes.length; i++) {
+      this.playTone({
+        type: 'triangle',
+        startFreq: notes[i],
+        gain,
+        duration,
+        delay: i * stepSec,
+      });
+    }
+  }
+
+  private playNoiseBurst(opts: {
+    filterType: BiquadFilterType;
+    freq: number;
+    endFreq?: number;
+    q?: number;
+    gain: number;
+    duration: number;
+    delay?: number;
+    offsetRange?: number;
+  }): void {
+    if (!this.canPlay() || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
+    const t0 = this.ctx.currentTime + (opts.delay ?? 0);
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
 
     const filter = this.ctx.createBiquadFilter();
-    const gain = this.ctx.createGain();
-
-    const rand = 0.86 + Math.random() * 0.28;
-    let duration = 0.045;
-
-    switch (surface) {
-      case SurfaceType.Granite:
-        // Sharp limestone clack-clack-clack!
-        filter.type = 'bandpass';
-        filter.frequency.value = 1750 * rand;
-        filter.Q.value = 4.2;
-        duration = 0.038;
-        break;
-      case SurfaceType.Scree:
-        // Gritty crunching gravel clatter
-        filter.type = 'bandpass';
-        filter.frequency.value = 1150 * rand;
-        filter.Q.value = 1.6;
-        duration = 0.07;
-        break;
-      case SurfaceType.Snow:
-        // Crisp muffled snow crunch
-        filter.type = 'lowpass';
-        filter.frequency.value = 780 * rand;
-        duration = 0.065;
-        break;
-      case SurfaceType.Turf:
-        filter.type = 'lowpass';
-        filter.frequency.value = 540 * rand;
-        duration = 0.055;
-        break;
+    filter.type = opts.filterType;
+    filter.frequency.setValueAtTime(Math.max(20, opts.freq), t0);
+    if (opts.endFreq !== undefined) {
+      filter.frequency.exponentialRampToValueAtTime(
+        Math.max(20, opts.endFreq),
+        t0 + opts.duration * 0.75,
+      );
     }
+    if (opts.q !== undefined) filter.Q.value = opts.q;
 
-    const vol = Math.min(0.45, intensity * (surface === SurfaceType.Granite ? 0.36 : 0.24));
-    gain.gain.setValueAtTime(vol, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(Math.max(MIN_EXP_GAIN, opts.gain), t0);
+    gain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, t0 + opts.duration);
 
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.masterGain);
-
-    src.start(now, Math.random() * 1.2, duration + 0.01);
+    src.addEventListener(
+      'ended',
+      () => {
+        src.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      },
+      { once: true },
+    );
+    src.start(t0, Math.random() * (opts.offsetRange ?? 1.0), opts.duration + 0.015);
   }
 
-  public playJump(charge: number): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(140 + charge * 60, now);
-    osc.frequency.exponentialRampToValueAtTime(340 + charge * 140, now + 0.12);
-    gain.gain.setValueAtTime(0.16, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-    osc.connect(gain);
-    gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.15);
-  }
+  /** Crisp material-aware hoof-clack impulse triggered directly by IK footfalls! */
+  public playHoofClack(surface: SurfaceType, intensity: number): void {
+    if (!this.canPlay() || intensity <= 0) return;
+    const rand = 0.86 + Math.random() * 0.28;
+    const vol = Math.min(0.45, intensity * (surface === SurfaceType.Granite ? 0.36 : 0.24));
+    if (vol < MIN_EXP_GAIN) return;
 
-  public playLanding(impactSpeed: number, pumped: boolean): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'sine';
-    const strength = Math.min(1, impactSpeed / 22);
-    osc.frequency.setValueAtTime(115, now);
-    osc.frequency.exponentialRampToValueAtTime(38, now + 0.14);
-    gain.gain.setValueAtTime(0.18 + strength * 0.22, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-    osc.connect(gain);
-    gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.17);
-
-    // Satisfying shimmering pitch-up rush when hitting a clean Slope-Pump boost!
-    if (pumped) {
-      const boostOsc = this.ctx.createOscillator();
-      const boostGain = this.ctx.createGain();
-      boostOsc.type = 'sawtooth';
-      const filt = this.ctx.createBiquadFilter();
-      filt.type = 'lowpass';
-      filt.frequency.value = 1200;
-      boostOsc.frequency.setValueAtTime(220, now);
-      boostOsc.frequency.exponentialRampToValueAtTime(520, now + 0.22);
-      boostGain.gain.setValueAtTime(0.11, now);
-      boostGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-      boostOsc.connect(filt);
-      filt.connect(boostGain);
-      boostGain.connect(this.masterGain);
-      boostOsc.start(now);
-      boostOsc.stop(now + 0.25);
+    switch (surface) {
+      case SurfaceType.Granite:
+        this.playNoiseBurst({
+          filterType: 'bandpass',
+          freq: 1750 * rand,
+          q: 4.2,
+          gain: vol,
+          duration: 0.038,
+          offsetRange: 1.2,
+        });
+        break;
+      case SurfaceType.Scree:
+        this.playNoiseBurst({
+          filterType: 'bandpass',
+          freq: 1150 * rand,
+          q: 1.6,
+          gain: vol,
+          duration: 0.07,
+          offsetRange: 1.2,
+        });
+        break;
+      case SurfaceType.Snow:
+        this.playNoiseBurst({
+          filterType: 'lowpass',
+          freq: 780 * rand,
+          gain: vol,
+          duration: 0.065,
+          offsetRange: 1.2,
+        });
+        break;
+      case SurfaceType.Turf:
+        this.playNoiseBurst({
+          filterType: 'lowpass',
+          freq: 540 * rand,
+          gain: vol,
+          duration: 0.055,
+          offsetRange: 1.2,
+        });
+        break;
     }
   }
 
-  /** Crisp celebratory arpeggio + punch when stomping a mid-air flip or 360 spin! */
-  public playTrickStomp(tier: number): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    const notes = tier >= 2 ? [523.25, 659.25, 783.99, 1046.5] : [440, 587.33, 880];
-    notes.forEach((freq, idx) => {
-      if (!this.ctx || !this.masterGain) return;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = 'triangle';
-      const t0 = now + idx * 0.045;
-      osc.frequency.setValueAtTime(freq, t0);
-      gain.gain.setValueAtTime(0.16, t0);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.2);
-      osc.connect(gain);
-      gain.connect(this.masterGain);
-      osc.start(t0);
-      osc.stop(t0 + 0.22);
+  public playJump(charge: number): void {
+    this.playTone({
+      type: 'triangle',
+      startFreq: 140 + charge * 60,
+      endFreq: 340 + charge * 140,
+      gain: 0.16,
+      duration: 0.14,
     });
+  }
+
+  public playLanding(impactSpeed: number, pumped: boolean): void {
+    const strength = Math.min(1, Math.max(0, impactSpeed) / 22);
+    this.playTone({
+      type: 'sine',
+      startFreq: 115,
+      endFreq: 38,
+      gain: 0.18 + strength * 0.22,
+      duration: 0.16,
+    });
+    if (pumped) {
+      this.playTone({
+        type: 'sawtooth',
+        startFreq: 220,
+        endFreq: 520,
+        gain: 0.11,
+        duration: 0.24,
+        lowpassFreq: 1200,
+      });
+    }
+  }
+
+  /** Crisp celebratory arpeggio when stomping a mid-air flip or 360 spin! */
+  public playTrickStomp(tier: number): void {
+    const notes = tier >= 2 ? [523.25, 659.25, 783.99, 1046.5] : [440, 587.33, 880];
+    this.playArpeggio(notes, 0.045, 0.16, 0.2);
   }
 
   /** Rising musical ping as combo multiplier climbs (x2, x3, x4...) */
   public playComboStep(multiplier: number): void {
-    if (!this.initialized || !this.ctx || !this.masterGain || multiplier < 2) return;
-    const now = this.ctx.currentTime;
-    const semitone = Math.min(14, multiplier - 2);
-    const freq = 440 * Math.pow(2, semitone / 12);
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(freq, now);
-    osc.frequency.exponentialRampToValueAtTime(freq * 1.12, now + 0.09);
-    gain.gain.setValueAtTime(0.11, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-    osc.connect(gain);
-    gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.14);
+    if (multiplier < 2) return;
+    const freq = 440 * Math.pow(2, Math.min(14, multiplier - 2) / 12);
+    this.playTone({
+      type: 'sine',
+      startFreq: freq,
+      endFreq: freq * 1.12,
+      gain: 0.11,
+      duration: 0.13,
+    });
   }
 
   /** Warm banking chord when a trick chain locks into total Style Score */
   public playComboBank(): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    [523.25, 659.25, 783.99].forEach((freq, idx) => {
-      if (!this.ctx || !this.masterGain) return;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = 'triangle';
-      const t0 = now + idx * 0.03;
-      osc.frequency.setValueAtTime(freq, t0);
-      gain.gain.setValueAtTime(0.1, t0);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.24);
-      osc.connect(gain);
-      gain.connect(this.masterGain);
-      osc.start(t0);
-      osc.stop(t0 + 0.26);
-    });
+    this.playArpeggio([523.25, 659.25, 783.99], 0.03, 0.1, 0.24);
   }
 
   /** Quick descending womp when a wipeout busts an unbanked combo */
   public playComboBust(): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'sawtooth';
-    const lp = this.ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.value = 650;
-    osc.frequency.setValueAtTime(240, now);
-    osc.frequency.exponentialRampToValueAtTime(95, now + 0.24);
-    gain.gain.setValueAtTime(0.14, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
-    osc.connect(lp);
-    lp.connect(gain);
-    gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.27);
+    this.playTone({
+      type: 'sawtooth',
+      startFreq: 240,
+      endFreq: 95,
+      gain: 0.14,
+      duration: 0.26,
+      lowpassFreq: 650,
+    });
   }
 
   public playCheckpoint(isFinish: boolean, ahead: boolean): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
     const notes = isFinish
       ? [523.25, 659.25, 783.99, 1046.5]
       : ahead
         ? [587.33, 880]
         : [493.88, 659.25];
-
-    notes.forEach((freq, idx) => {
-      if (!this.ctx || !this.masterGain) return;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = 'triangle';
-      const t0 = now + idx * 0.065;
-      osc.frequency.setValueAtTime(freq, t0);
-      gain.gain.setValueAtTime(0.14, t0);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.22);
-      osc.connect(gain);
-      gain.connect(this.masterGain);
-      osc.start(t0);
-      osc.stop(t0 + 0.24);
-    });
+    this.playArpeggio(notes, 0.065, 0.14, 0.22);
   }
 
-  /** Cheeky, unmistakable dual-formant goat bleat ("MAAA-AAA-AH!") that cuts cleanly over wind */
-  public playBleat(pitchMul = 1.0, volumeMul = 1.0): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    this.windDuckUntil = Math.max(this.windDuckUntil, now + 0.55);
+  private playVocalBleat(opts: {
+    basePitch: number;
+    pitchRise: number;
+    pitchFall: number;
+    riseAt: number;
+    duration: number;
+    sustainAt: number;
+    vibRate: number;
+    vibDepth: number;
+    f1Start: number;
+    f1Peak: number;
+    f1End: number;
+    f1Q: number;
+    f1Gain: number;
+    f2Freq: number;
+    f2Q: number;
+    peakGain: number;
+    duckSec: number;
+    echo?: boolean;
+    delaySec?: number;
+  }): void {
+    if (!this.canPlay() || !this.ctx || !this.masterGain) return;
+    if (opts.peakGain < MIN_EXP_GAIN || opts.basePitch <= 0) return;
+
+    const now = this.ctx.currentTime + (opts.delaySec ?? 0);
+    this.windDuckUntil = Math.max(this.windDuckUntil, now + opts.duckSec);
 
     const osc = this.ctx.createOscillator();
     const subOsc = this.ctx.createOscillator();
@@ -412,199 +519,167 @@ export class GoatAudio {
     const f2 = this.ctx.createBiquadFilter();
     const env = this.ctx.createGain();
 
-    // Dual-oscillator vocal cord source (sawtooth + nasal square harmonic)
-    const basePitch = (295 + Math.random() * 50) * pitchMul;
     osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(basePitch, now);
-    osc.frequency.linearRampToValueAtTime(basePitch * 1.14, now + 0.13);
-    osc.frequency.exponentialRampToValueAtTime(basePitch * 0.78, now + 0.44);
+    osc.frequency.setValueAtTime(opts.basePitch, now);
+    osc.frequency.linearRampToValueAtTime(opts.basePitch * opts.pitchRise, now + opts.riseAt);
+    osc.frequency.exponentialRampToValueAtTime(
+      Math.max(40, opts.basePitch * opts.pitchFall),
+      now + opts.duration,
+    );
 
     subOsc.type = 'triangle';
-    subOsc.frequency.setValueAtTime(basePitch * 0.5, now);
-    subOsc.frequency.linearRampToValueAtTime(basePitch * 0.56, now + 0.13);
-    subOsc.frequency.exponentialRampToValueAtTime(basePitch * 0.4, now + 0.44);
+    subOsc.frequency.setValueAtTime(opts.basePitch * 0.5, now);
+    subOsc.frequency.linearRampToValueAtTime(
+      opts.basePitch * 0.5 * opts.pitchRise,
+      now + opts.riseAt,
+    );
+    subOsc.frequency.exponentialRampToValueAtTime(
+      Math.max(20, opts.basePitch * 0.5 * opts.pitchFall),
+      now + opts.duration,
+    );
 
-    // Classic rapid goat vocal wobble (~22 Hz FM + subtle AM tremolo!)
-    vibrato.frequency.value = 21 + Math.random() * 4;
-    vibGain.gain.value = 28 * pitchMul;
+    vibrato.frequency.value = opts.vibRate;
+    vibGain.gain.value = opts.vibDepth;
     vibrato.connect(vibGain);
     vibGain.connect(osc.frequency);
 
-    // Parallel dual vocal-tract formants (preserves full vocal loudness instead of attenuating!)
     f1.type = 'peaking';
-    f1.frequency.setValueAtTime(760 * pitchMul, now);
-    f1.frequency.linearRampToValueAtTime(1020 * pitchMul, now + 0.15);
-    f1.frequency.linearRampToValueAtTime(680 * pitchMul, now + 0.44);
-    f1.Q.value = 2.4;
-    f1.gain.value = 10;
+    f1.frequency.setValueAtTime(opts.f1Start, now);
+    f1.frequency.linearRampToValueAtTime(opts.f1Peak, now + opts.riseAt + 0.02);
+    f1.frequency.linearRampToValueAtTime(opts.f1End, now + opts.duration);
+    f1.Q.value = opts.f1Q;
+    f1.gain.value = opts.f1Gain;
 
     f2.type = 'lowpass';
-    f2.frequency.setValueAtTime(2400 * pitchMul, now);
-    f2.Q.value = 2.2;
+    f2.frequency.setValueAtTime(opts.f2Freq, now);
+    f2.Q.value = opts.f2Q;
 
-    const peak = Math.min(0.95, 0.52 * volumeMul);
-    env.gain.setValueAtTime(0.001, now);
-    env.gain.linearRampToValueAtTime(peak, now + 0.03);
-    env.gain.setValueAtTime(peak * 0.88, now + 0.28);
-    env.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
+    env.gain.setValueAtTime(MIN_EXP_GAIN, now);
+    env.gain.linearRampToValueAtTime(opts.peakGain, now + 0.03);
+    env.gain.linearRampToValueAtTime(opts.peakGain * 0.88, now + opts.sustainAt);
+    env.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + opts.duration + 0.02);
 
     osc.connect(f1);
     subOsc.connect(f1);
     f1.connect(f2);
     f2.connect(env);
     env.connect(this.masterGain);
-
-    osc.start(now);
-    subOsc.start(now);
-    vibrato.start(now);
-    osc.stop(now + 0.48);
-    subOsc.stop(now + 0.48);
-    vibrato.stop(now + 0.48);
-  }
-
-  /** Heroic, loud echoing mountain-canyon Apex Bleat ("BAAA-AA-AA!") with alpine echoes */
-  public playApexBleat(): void {
-    if (!this.initialized || !this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    this.windDuckUntil = Math.max(this.windDuckUntil, now + 1.05);
-
-    const osc = this.ctx.createOscillator();
-    const subOsc = this.ctx.createOscillator();
-    const vibrato = this.ctx.createOscillator();
-    const vibGain = this.ctx.createGain();
-    const f1 = this.ctx.createBiquadFilter();
-    const f2 = this.ctx.createBiquadFilter();
-    const dryGain = this.ctx.createGain();
-
-    const base = 340 + Math.random() * 40;
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(base, now);
-    osc.frequency.linearRampToValueAtTime(base * 1.24, now + 0.16);
-    osc.frequency.exponentialRampToValueAtTime(base * 0.84, now + 0.58);
-
-    subOsc.type = 'triangle';
-    subOsc.frequency.setValueAtTime(base * 0.5, now);
-    subOsc.frequency.linearRampToValueAtTime(base * 0.62, now + 0.16);
-    subOsc.frequency.exponentialRampToValueAtTime(base * 0.42, now + 0.58);
-
-    vibrato.frequency.value = 24;
-    vibGain.gain.value = 34;
-    vibrato.connect(vibGain);
-    vibGain.connect(osc.frequency);
-
-    f1.type = 'peaking';
-    f1.frequency.setValueAtTime(920, now);
-    f1.frequency.linearRampToValueAtTime(1420, now + 0.18);
-    f1.frequency.linearRampToValueAtTime(840, now + 0.58);
-    f1.Q.value = 2.6;
-    f1.gain.value = 12;
-
-    f2.type = 'lowpass';
-    f2.frequency.setValueAtTime(2800, now);
-    f2.Q.value = 2.0;
-
-    dryGain.gain.setValueAtTime(0.001, now);
-    dryGain.gain.linearRampToValueAtTime(0.68, now + 0.03);
-    dryGain.gain.setValueAtTime(0.6, now + 0.36);
-    dryGain.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
-
-    osc.connect(f1);
-    subOsc.connect(f1);
-    f1.connect(f2);
-    f2.connect(dryGain);
-    dryGain.connect(this.masterGain);
-
-    // 3-tap alpine canyon slapback echoes!
-    const echoTimes = [0.24, 0.52, 0.82];
-    const echoGains = [0.46, 0.25, 0.12];
-    for (let i = 0; i < echoTimes.length; i++) {
-      const delay = this.ctx.createDelay(1.2);
-      delay.delayTime.value = echoTimes[i];
-      const lp = this.ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.value = 1800 - i * 420;
-      const eGain = this.ctx.createGain();
-      eGain.gain.value = echoGains[i];
-      dryGain.connect(delay);
-      delay.connect(lp);
-      lp.connect(eGain);
-      eGain.connect(this.masterGain);
+    if (opts.echo && this.canyonEchoIn) {
+      env.connect(this.canyonEchoIn);
     }
 
+    const stopAt = now + opts.duration + 0.04;
+    osc.addEventListener(
+      'ended',
+      () => {
+        osc.disconnect();
+        subOsc.disconnect();
+        vibrato.disconnect();
+        vibGain.disconnect();
+        f1.disconnect();
+        f2.disconnect();
+        env.disconnect();
+      },
+      { once: true },
+    );
     osc.start(now);
     subOsc.start(now);
     vibrato.start(now);
-    osc.stop(now + 0.62);
-    subOsc.stop(now + 0.62);
-    vibrato.stop(now + 0.62);
+    osc.stop(stopAt);
+    subOsc.stop(stopAt);
+    vibrato.stop(stopAt);
+  }
+
+  /** Cheeky, unmistakable dual-formant goat bleat ("MAAA-AAA-AH!") that cuts cleanly over wind */
+  public playBleat(pitchMul = 1.0, volumeMul = 1.0, delaySec = 0): void {
+    const safePitch = Math.max(0.25, pitchMul);
+    const peak = Math.min(0.95, 0.52 * Math.max(0, volumeMul));
+    if (peak < MIN_EXP_GAIN) return;
+
+    this.playVocalBleat({
+      basePitch: (295 + Math.random() * 50) * safePitch,
+      pitchRise: 1.14,
+      pitchFall: 0.78,
+      riseAt: 0.13,
+      duration: 0.44,
+      sustainAt: 0.28,
+      vibRate: 21 + Math.random() * 4,
+      vibDepth: 28 * safePitch,
+      f1Start: 760 * safePitch,
+      f1Peak: 1020 * safePitch,
+      f1End: 680 * safePitch,
+      f1Q: 2.4,
+      f1Gain: 10,
+      f2Freq: 2400 * safePitch,
+      f2Q: 2.2,
+      peakGain: peak,
+      duckSec: 0.55,
+      delaySec,
+    });
+  }
+
+  /** Heroic, loud echoing mountain-canyon Apex Bleat ("BAAA-AA-AA!") with shared alpine echoes */
+  public playApexBleat(): void {
+    this.playVocalBleat({
+      basePitch: 340 + Math.random() * 40,
+      pitchRise: 1.24,
+      pitchFall: 0.84,
+      riseAt: 0.16,
+      duration: 0.58,
+      sustainAt: 0.36,
+      vibRate: 24,
+      vibDepth: 34,
+      f1Start: 920,
+      f1Peak: 1420,
+      f1End: 840,
+      f1Q: 2.6,
+      f1Gain: 12,
+      f2Freq: 2800,
+      f2Q: 2.0,
+      peakGain: 0.68,
+      duckSec: 1.05,
+      echo: true,
+    });
   }
 
   /** Snappy horn-lunge whoosh when initiating a Headbutt Ram */
   public playHeadbuttSwing(): void {
-    if (!this.initialized || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    const filt = this.ctx.createBiquadFilter();
-    filt.type = 'bandpass';
-    filt.frequency.setValueAtTime(340, now);
-    filt.frequency.exponentialRampToValueAtTime(1100, now + 0.12);
-    filt.Q.value = 2.0;
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.22, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-    src.connect(filt);
-    filt.connect(gain);
-    gain.connect(this.masterGain);
-    src.start(now, Math.random(), 0.18);
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 340,
+      endFreq: 1100,
+      q: 2.0,
+      gain: 0.22,
+      duration: 0.16,
+    });
   }
 
-  /** Meaty horn-crack + sub-bass punch + startled victim bleat when ramming a rival goat! */
+  /** Meaty horn-crack + sub-bass punch + sample-accurate startled victim bleat! */
   public playHeadbuttHit(): void {
-    if (!this.initialized || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-
-    // 1. Deep punchy sub-bass thump
-    const sub = this.ctx.createOscillator();
-    const subGain = this.ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(175, now);
-    sub.frequency.exponentialRampToValueAtTime(42, now + 0.16);
-    subGain.gain.setValueAtTime(0.42, now);
-    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-    sub.connect(subGain);
-    subGain.connect(this.masterGain);
-    sub.start(now);
-    sub.stop(now + 0.19);
-
-    // 2. Crisp horn-clack crack
-    const crack = this.ctx.createBufferSource();
-    crack.buffer = this.noiseBuffer;
-    const filt = this.ctx.createBiquadFilter();
-    filt.type = 'bandpass';
-    filt.frequency.value = 2100;
-    filt.Q.value = 2.8;
-    const cGain = this.ctx.createGain();
-    cGain.gain.setValueAtTime(0.38, now);
-    cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
-    crack.connect(filt);
-    filt.connect(cGain);
-    cGain.connect(this.masterGain);
-    crack.start(now, Math.random(), 0.09);
-
-    // 3. Outraged higher-pitched victim goat bleat!
-    window.setTimeout(() => {
-      this.playBleat(1.28 + Math.random() * 0.18);
-    }, 35);
+    if (!this.canPlay()) return;
+    this.playTone({
+      type: 'sine',
+      startFreq: 175,
+      endFreq: 42,
+      gain: 0.42,
+      duration: 0.18,
+    });
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 2100,
+      q: 2.8,
+      gain: 0.38,
+      duration: 0.075,
+    });
+    this.playBleat(1.28 + Math.random() * 0.18, 1.0, 0.035);
   }
 
   /** Rumbling alpine rockslide / snow-slab avalanche roar with fracture cracks */
   public playHazardRoar(durationSec = 6.5, isAvalanche = false): void {
-    if (!this.initialized || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
+    if (!this.canPlay() || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dur = Math.max(2.0, durationSec);
 
-    // 1. Deep seismic sub-rumble bed
     const rumbleSrc = this.ctx.createBufferSource();
     rumbleSrc.buffer = this.noiseBuffer;
     rumbleSrc.loop = true;
@@ -617,67 +692,56 @@ export class GoatAudio {
     lp.Q.value = 1.6;
 
     const rGain = this.ctx.createGain();
-    rGain.gain.setValueAtTime(0.001, now);
+    rGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
     rGain.gain.linearRampToValueAtTime(isAvalanche ? 0.52 : 0.58, now + 0.45);
-    rGain.gain.setValueAtTime(isAvalanche ? 0.44 : 0.48, now + dur * 0.52);
-    rGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    rGain.gain.linearRampToValueAtTime(isAvalanche ? 0.44 : 0.48, now + dur * 0.52);
+    rGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + dur);
 
     rumbleSrc.connect(lp);
     lp.connect(rGain);
     rGain.connect(this.masterGain);
+    rumbleSrc.addEventListener(
+      'ended',
+      () => {
+        rumbleSrc.disconnect();
+        lp.disconnect();
+        rGain.disconnect();
+      },
+      { once: true },
+    );
     rumbleSrc.start(now, Math.random() * 0.5, dur + 0.1);
 
-    // 2. Staggered fracture cracks / boulder impacts in the opening second
     const cracks = isAvalanche ? 3 : 5;
     for (let i = 0; i < cracks; i++) {
-      const t0 = now + i * (isAvalanche ? 0.14 : 0.1) + Math.random() * 0.05;
-      const crackSrc = this.ctx.createBufferSource();
-      crackSrc.buffer = this.noiseBuffer;
-
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.value = (isAvalanche ? 1200 : 760) + Math.random() * 520;
-      bp.Q.value = isAvalanche ? 1.2 : 2.4;
-
-      const cGain = this.ctx.createGain();
-      cGain.gain.setValueAtTime(isAvalanche ? 0.24 : 0.34, t0);
-      cGain.gain.exponentialRampToValueAtTime(0.001, t0 + (isAvalanche ? 0.24 : 0.16));
-
-      crackSrc.connect(bp);
-      bp.connect(cGain);
-      cGain.connect(this.masterGain);
-      crackSrc.start(t0, Math.random(), 0.26);
+      this.playNoiseBurst({
+        filterType: 'bandpass',
+        freq: (isAvalanche ? 1200 : 760) + Math.random() * 520,
+        q: isAvalanche ? 1.2 : 2.4,
+        gain: isAvalanche ? 0.24 : 0.34,
+        duration: isAvalanche ? 0.24 : 0.16,
+        delay: i * (isAvalanche ? 0.14 : 0.1) + Math.random() * 0.05,
+      });
     }
   }
 
   /** Snappy dual-curtain mechanical DSLR shutter click for quick screenshots */
   public playShutter(): void {
-    if (!this.initialized || !this.ctx || !this.noiseBuffer || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-
-    const clicks: ReadonlyArray<{ offset: number; freq: number; q: number; gain: number }> = [
-      { offset: 0, freq: 3400, q: 2.4, gain: 0.28 },
-      { offset: 0.032, freq: 2450, q: 2.0, gain: 0.22 },
-    ];
-
-    for (const c of clicks) {
-      const t0 = now + c.offset;
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.value = c.freq;
-      bp.Q.value = c.q;
-
-      const g = this.ctx.createGain();
-      g.gain.setValueAtTime(c.gain, t0);
-      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.026);
-
-      src.connect(bp);
-      bp.connect(g);
-      g.connect(this.masterGain);
-      src.start(t0, Math.random() * 0.8, 0.032);
-    }
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 3400,
+      q: 2.4,
+      gain: 0.28,
+      duration: 0.026,
+      offsetRange: 0.8,
+    });
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 2450,
+      q: 2.0,
+      gain: 0.22,
+      duration: 0.026,
+      delay: 0.032,
+      offsetRange: 0.8,
+    });
   }
 }

@@ -1,8 +1,9 @@
+import './styles/hud.css';
 import * as THREE from 'three';
 import { InputManager } from './input/InputManager';
 import { isTouchCapableDevice } from './input/TouchControls';
 import { AlpineEnvironment } from './world/Environment';
-import { AlpineCourse } from './world/AlpineCourse';
+import { AlpineCourse, NearestSampleResult } from './world/AlpineCourse';
 import { AlpineHazard } from './world/AlpineHazard';
 import { CheckpointManager } from './world/Checkpoints';
 import {
@@ -28,43 +29,7 @@ import { BuildBadge } from './ui/BuildBadge';
 import { ScreenshotCapture } from './ui/ScreenshotCapture';
 import { ComboTracker } from './scoring/ComboTracker';
 import { trackEvent, trackEventOnce } from './analytics';
-import { GoatPhysicsSnapshot, InputDevice, SurfaceType } from './types';
-
-function createEmptySnapshot(): GoatPhysicsSnapshot {
-  return {
-    position: new THREE.Vector3(),
-    velocity: new THREE.Vector3(),
-    forward: new THREE.Vector3(0, 0, -1),
-    up: new THREE.Vector3(0, 1, 0),
-    speed: 0,
-    grounded: false,
-    crouching: false,
-    crouchAmount: 0,
-    jumpCharge: 0,
-    pumpBoostFlash: 0,
-    pumpingNow: false,
-    pumpReady: false,
-    lastPumpGainKmh: 0,
-    slopeDeg: 0,
-    surface: SurfaceType.Turf,
-    groundNormal: new THREE.Vector3(0, 1, 0),
-    wallRunning: false,
-    wallNormal: new THREE.Vector3(),
-    wallSide: 0,
-    steerAngle: 0,
-    bailedOut: false,
-    bailTimer: 0,
-    outOfBounds: false,
-    airTime: 0,
-    gaitPhase: 0,
-    headbuttAnim: 0,
-    bleatAnim: 0,
-    apexBleatReady: false,
-    flipAngle: 0,
-    spinAngle: 0,
-    exposureHeight: 0,
-  };
-}
+import { createEmptySnapshot, InputDevice, InputState, SurfaceType } from './types';
 
 const COAT_STORAGE_KEY = 'apex-goat-coat-v1';
 
@@ -128,7 +93,45 @@ class ApexGoatGame {
   private fpsSampleStart = performance.now();
   private currentFps = 0;
   private contextLost = false;
+  private rafId: number | null = null;
   private readonly fixedDt = 1 / 120; // Deterministic 120 Hz physics!
+
+  // Latched edge-triggered inputs so >120Hz frames with 0 physics substeps never drop presses!
+  private latchedJumpPress = false;
+  private latchedJumpRelease = false;
+  private latchedHeadbutt = false;
+
+  // Reusable zero-GC scratch buffers for render/physics loops
+  private readonly _emitPos = new THREE.Vector3();
+  private readonly _emitVel = new THREE.Vector3();
+  private _nearestOut?: NearestSampleResult;
+  private readonly _subInput: InputState = {
+    device: 'keyboard',
+    gamepadConnected: false,
+    gamepadLayout: 'xbox',
+    throttle: 0,
+    steer: 0,
+    airPitch: 0,
+    airSpin: 0,
+    jumpHeld: false,
+    jumpJustPressed: false,
+    jumpJustReleased: false,
+    crouchHeld: false,
+    headbuttJustPressed: false,
+    bleatJustPressed: false,
+    restartJustPressed: false,
+    checkpointJustPressed: false,
+    cameraToggleJustPressed: false,
+    pauseJustPressed: false,
+    backJustPressed: false,
+    muteToggleJustPressed: false,
+    helpToggleJustPressed: false,
+    sceneCycleJustPressed: false,
+    mapToggleJustPressed: false,
+    hazardTriggerJustPressed: false,
+    screenshotJustPressed: false,
+    confirmJustPressed: false,
+  };
 
   constructor() {
     this.isMobileProfile = isTouchCapableDevice();
@@ -192,6 +195,7 @@ class ApexGoatGame {
       if (this.contextLost) return;
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.goatCam.resize(window.innerWidth, window.innerHeight);
+      this.horizonCompass.syncDimensions();
       this.updateOrientationGuard();
     };
     window.addEventListener('resize', onViewportResize);
@@ -200,6 +204,10 @@ class ApexGoatGame {
     this.renderer.domElement.addEventListener('webglcontextlost', (event) => {
       event.preventDefault();
       this.contextLost = true;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
       if (this.started && !this.paused && !this.checkpoints.runFinished) {
         this.setPaused(true);
       }
@@ -214,9 +222,12 @@ class ApexGoatGame {
       hideWebglFallback();
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.goatCam.resize(window.innerWidth, window.innerHeight);
+      this.horizonCompass.syncDimensions();
       this.lastFrameTime = performance.now();
       this.accumulator = 0;
-      requestAnimationFrame(this.loop);
+      if (this.rafId === null) {
+        this.rafId = requestAnimationFrame(this.loop);
+      }
     });
 
     this.updateOrientationGuard();
@@ -284,7 +295,7 @@ class ApexGoatGame {
   }
 
   private captureScreenshot(source: 'keyboard' | 'gamepad'): void {
-    if (!this.screenshot.canCapture()) return;
+    if (this.contextLost || !this.screenshot.canCapture()) return;
     if (source === 'keyboard') {
       // Ensure WebGL backbuffer holds the current live frame before synchronous readback
       this.renderer.render(this.scene, this.goatCam.camera);
@@ -345,7 +356,8 @@ class ApexGoatGame {
       return;
     }
 
-    const nearest = this.course.findNearestSample(this.snapshot.position);
+    const nearest = this.course.findNearestSample(this.snapshot.position, this._nearestOut);
+    this._nearestOut = nearest;
     const flavor = this.hazard.trigger(nearest.sample.t, this.snapshot.surface);
     if (!flavor) return;
 
@@ -368,7 +380,6 @@ class ApexGoatGame {
     // Preserve smoothed camera position so dropping in swoops cinematically from the start orbit!
     this.resetRun(true);
     this.rig.setFirstPersonMode(this.goatCam.mode === 'gopro');
-    this.checkpoints.startRun();
     this.updateTouchControlsVisibility();
     this.onboarding.startAfterDropIn();
     this.hud.showBanner('DROP IN!', 'THREAD THE RAZOR LEDGE', 1300);
@@ -544,13 +555,6 @@ class ApexGoatGame {
       });
     });
 
-    window.addEventListener('keydown', (e) => {
-      if (!this.started && (e.code === 'Space' || e.code === 'Enter')) {
-        e.preventDefault();
-        this.beginGame();
-      }
-    });
-
     // Auto-pause when switching tabs so timer doesn't run away
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && this.started && !this.paused && !this.checkpoints.runFinished) {
@@ -651,7 +655,12 @@ class ApexGoatGame {
   private resetRun(preserveCameraBlend = false): void {
     this.setPaused(false);
     this.finishOverlayEl.classList.add('hidden');
+    this.hud.hideWipeout();
     this.maxRunSpeedKmh = 0;
+    this.accumulator = 0;
+    this.latchedJumpPress = false;
+    this.latchedJumpRelease = false;
+    this.latchedHeadbutt = false;
     this.controller.resetTo(this.course.startPosition, this.course.startForward);
     this.checkpoints.reset();
     if (this.started) {
@@ -660,6 +669,7 @@ class ApexGoatGame {
     this.recorder.reset();
     this.herd.reset();
     this.hazard.reset();
+    this.particles.reset();
     this.carveTrails.reset();
     this.combo.reset();
     this.goatCam.startOrbit = !this.started;
@@ -688,7 +698,9 @@ class ApexGoatGame {
     if (this.checkpoints.runFinished) {
       const sFin = this.course.getSampleAt(0.925);
       this.controller.resetTo(this.course.finishStopPos, sFin.tangent);
+      this.controller.enterFinishState();
       this.goatCam.reset();
+      this.goatCam.victoryOrbit = true;
       this.hud.showBanner('FINISH MEADOW', 'PRESS R FOR A NEW RUN', 1200);
       return;
     }
@@ -705,8 +717,9 @@ class ApexGoatGame {
   }
 
   private loop = (now: number): void => {
+    this.rafId = null;
     if (this.contextLost) return;
-    requestAnimationFrame(this.loop);
+    this.rafId = requestAnimationFrame(this.loop);
 
     const frameDt = Math.min(0.05, Math.max(0.0001, (now - this.lastFrameTime) / 1000));
     this.lastFrameTime = now;
@@ -742,12 +755,18 @@ class ApexGoatGame {
       trackEventOnce(`camera/${mode}`, `Camera: ${mode}`);
     }
 
-    // Allow Gamepad A/Cross or Start to drop straight in from the Start overlay!
-    if (!this.started && (input.jumpJustPressed || input.pauseJustPressed)) {
+    // Start overlay drop-in: Space / Enter / Gamepad A / Start (consumes transition frame cleanly
+    // so Start never immediately pauses and Space never jumps off the starting line!)
+    let skipPlayThisFrame = false;
+    if (
+      !this.started &&
+      (input.jumpJustPressed || input.pauseJustPressed || input.confirmJustPressed)
+    ) {
       this.beginGame();
+      skipPlayThisFrame = true;
     }
 
-    if (this.started) {
+    if (this.started && !skipPlayThisFrame) {
       if (input.device !== this.lastTrackedInputDevice) {
         this.lastTrackedInputDevice = input.device;
         trackEventOnce(`input/${input.device}`, `Input: ${input.device}`);
@@ -776,13 +795,19 @@ class ApexGoatGame {
         trackEvent(isRetry ? 'run/retry' : 'run/restart', isRetry ? 'Run Retry' : 'Run Restart');
         this.resetRun();
         this.hud.showBanner('RESTART', 'GO!', 650);
+        skipPlayThisFrame = true;
       }
 
-      // On the finish screen, Space or Enter also triggers an instant Trackmania restart!
-      if (this.checkpoints.runFinished && input.jumpJustPressed) {
+      // On the finish screen, Space, Enter, or Gamepad A triggers an instant restart without jumping!
+      if (
+        !skipPlayThisFrame &&
+        this.checkpoints.runFinished &&
+        (input.jumpJustPressed || input.confirmJustPressed)
+      ) {
         trackEvent('run/retry', 'Run Retry');
         this.resetRun();
         this.hud.showBanner('RACE YOUR GHOST!', 'GO!', 800);
+        skipPlayThisFrame = true;
       }
 
       if (this.paused) {
@@ -796,7 +821,7 @@ class ApexGoatGame {
         return;
       }
 
-      if (input.bleatJustPressed) {
+      if (!skipPlayThisFrame && input.bleatJustPressed) {
         this.audio.unlock();
         const startled = this.herd.startleNear(this.controller.position, 9.5);
         const bleatType = this.controller.triggerBleat(startled);
@@ -816,7 +841,7 @@ class ApexGoatGame {
           );
           const chorusCount = Math.min(3, startled);
           for (let i = 0; i < chorusCount; i++) {
-            window.setTimeout(() => this.audio.playBleat(1.18 + Math.random() * 0.25), 85 + i * 75);
+            this.audio.playBleat(1.18 + Math.random() * 0.25, 1.0, 0.085 + i * 0.075);
           }
           this.hud.showBanner(
             startled > 1 ? `HERD TAUNT ×${startled}!` : 'HERD TAUNT!',
@@ -827,200 +852,208 @@ class ApexGoatGame {
           this.audio.playBleat();
         }
       }
-      if (input.checkpointJustPressed) {
+      if (!skipPlayThisFrame && input.checkpointJustPressed) {
         this.resetToCheckpoint();
       }
 
-      // Fixed 120 Hz physics accumulator (zero tunneling, 100% deterministic!)
-      this.accumulator += frameDt;
-      let steps = 0;
-      const maxSteps = 8;
+      if (!skipPlayThisFrame) {
+        // Latch edge-triggered physics actions so >120Hz render frames never drop presses
+        if (input.jumpJustPressed) this.latchedJumpPress = true;
+        if (input.jumpJustReleased) this.latchedJumpRelease = true;
+        if (input.headbuttJustPressed) this.latchedHeadbutt = true;
 
-      while (this.accumulator >= this.fixedDt && steps < maxSteps) {
-        // Consume edge-triggered jump & headbutt only on the first substep
-        const subInput =
-          steps === 0
-            ? input
-            : {
-                ...input,
-                jumpJustPressed: false,
-                jumpJustReleased: false,
-                headbuttJustPressed: false,
-              };
+        // Fixed 120 Hz physics accumulator (zero tunneling, 100% deterministic!)
+        this.accumulator += frameDt;
+        let steps = 0;
+        const maxSteps = 8;
 
-        this.controller.step(this.fixedDt, subInput, {
-          onHeadbuttStart: () => {
-            this.audio.playHeadbuttSwing();
-            this.goatCam.addShake(0.18);
-            this.input.rumble(0.18, 0.35, 65);
-          },
-          onJump: (ev) => {
-            this.audio.playJump(ev.wallKick ? 0.9 : ev.charge);
-            this.particles.emitBurst(
-              ev.position.clone().add(new THREE.Vector3(0, -0.7, 0)),
-              this.controller.velocity.clone().multiplyScalar(-0.4),
-              ev.surface,
-              ev.wallKick ? 12 : 6,
-            );
-            if (ev.wallKick) {
-              this.goatCam.addShake(0.35);
-              this.input.rumble(0.5, 0.72, 100);
-              const mult = this.scoreTrick('WALL KICK', 220);
-              this.hud.showBanner('WALL KICK!', `×${mult} COMBO · +BOOST`, 650);
-            }
-          },
-          onLand: (ev) => {
-            this.audio.playLanding(ev.impactSpeed, ev.pumped);
-            this.goatCam.addShake(
-              Math.min(
-                0.95,
-                ev.impactSpeed / 24 + (ev.pumped ? 0.35 : 0) + (ev.trickCount > 0 ? 0.35 : 0),
-              ),
-            );
-            this.particles.emitBurst(
-              ev.position.clone().add(new THREE.Vector3(0, -0.7, 0)),
-              this.controller.velocity.clone().multiplyScalar(0.3),
-              ev.surface,
-              ev.pumped || ev.trickCount > 0 ? 20 : 8,
-            );
-            if (ev.bailed) {
-              this.input.rumble(0.95, 0.8, 240);
+        Object.assign(this._subInput, input);
+
+        while (this.accumulator >= this.fixedDt && steps < maxSteps) {
+          this._subInput.jumpJustPressed = steps === 0 ? this.latchedJumpPress : false;
+          this._subInput.jumpJustReleased = steps === 0 ? this.latchedJumpRelease : false;
+          this._subInput.headbuttJustPressed = steps === 0 ? this.latchedHeadbutt : false;
+
+          this.controller.step(this.fixedDt, this._subInput, {
+            onHeadbuttStart: () => {
+              this.audio.playHeadbuttSwing();
+              this.goatCam.addShake(0.18);
+              this.input.rumble(0.18, 0.35, 65);
+            },
+            onJump: (ev) => {
+              this.audio.playJump(ev.wallKick ? 0.9 : ev.charge);
+              this._emitPos.copy(ev.position);
+              this._emitPos.y -= 0.7;
+              this._emitVel.copy(this.controller.velocity).multiplyScalar(-0.4);
+              this.particles.emitBurst(
+                this._emitPos,
+                this._emitVel,
+                ev.surface,
+                ev.wallKick ? 12 : 6,
+              );
+              if (ev.wallKick) {
+                this.goatCam.addShake(0.35);
+                this.input.rumble(0.5, 0.72, 100);
+                const mult = this.scoreTrick('WALL KICK', 220);
+                this.hud.showBanner('WALL KICK!', `×${mult} COMBO · +BOOST`, 650);
+              }
+            },
+            onLand: (ev) => {
+              this.audio.playLanding(ev.impactSpeed, ev.pumped);
+              this.goatCam.addShake(
+                Math.min(
+                  0.95,
+                  ev.impactSpeed / 24 + (ev.pumped ? 0.35 : 0) + (ev.trickCount > 0 ? 0.35 : 0),
+                ),
+              );
+              this._emitPos.copy(ev.position);
+              this._emitPos.y -= 0.7;
+              this._emitVel.copy(this.controller.velocity).multiplyScalar(0.3);
+              this.particles.emitBurst(
+                this._emitPos,
+                this._emitVel,
+                ev.surface,
+                ev.pumped || ev.trickCount > 0 ? 20 : 8,
+              );
+              if (ev.bailed) {
+                this.input.rumble(0.95, 0.8, 240);
+                this.audio.playBleat();
+                if (this.combo.bust()) {
+                  this.audio.playComboBust();
+                }
+                this.hud.showWipeout(
+                  ev.trickBail ? 'TRICK BAIL' : 'WIPEOUT',
+                  ev.trickBail ? 'Under-rotated landing' : 'Hard impact',
+                );
+              } else if (ev.trickLabel) {
+                this.audio.playTrickStomp(ev.trickCount);
+                this.input.rumble(0.82, 0.78, 160);
+                const cleanLabel = ev.trickLabel.replace(/!$/, '');
+                let mult = this.scoreTrick(cleanLabel, 350 * ev.trickCount);
+                if (ev.pumped) {
+                  mult = this.scoreTrick('SLOPE PUMP', 200 + ev.pumpGainKmh * 3);
+                }
+                const totalGain = ev.trickBoostKmh + ev.pumpGainKmh;
+                const sub = ev.pumped
+                  ? `STOMP + PUMP (+${totalGain} KM/H) · ×${mult}`
+                  : `CLEAN STOMP · +${ev.trickBoostKmh} KM/H · ×${mult}`;
+                this.hud.showBanner(ev.trickLabel, sub, 1100);
+              } else if (ev.pumped) {
+                this.input.rumble(0.75, 0.6, 145);
+                const mult = this.scoreTrick('SLOPE PUMP', 200 + ev.pumpGainKmh * 3);
+                this.hud.showBanner(`SLOPE PUMP +${ev.pumpGainKmh} KM/H`, `×${mult} COMBO`, 850);
+              } else if (ev.impactSpeed > 6) {
+                const str = Math.min(0.62, ev.impactSpeed / 26);
+                this.input.rumble(str, str * 0.65, 85);
+              }
+            },
+            onOutOfBounds: () => {
+              this.input.rumble(0.85, 0.6, 200);
               this.audio.playBleat();
               if (this.combo.bust()) {
                 this.audio.playComboBust();
               }
-              this.hud.showWipeout(
-                ev.trickBail ? 'TRICK BAIL' : 'WIPEOUT',
-                ev.trickBail ? 'Under-rotated landing' : 'Hard impact',
-              );
-            } else if (ev.trickLabel) {
-              this.audio.playTrickStomp(ev.trickCount);
-              this.input.rumble(0.82, 0.78, 160);
-              const cleanLabel = ev.trickLabel.replace(/!$/, '');
-              let mult = this.scoreTrick(cleanLabel, 350 * ev.trickCount);
-              if (ev.pumped) {
-                mult = this.scoreTrick('SLOPE PUMP', 200 + ev.pumpGainKmh * 3);
+              this.hud.showWipeout('OFF CLIFF', 'Snapping back to track');
+            },
+          });
+
+          // Solid physical herd hitboxes + multi-goat Headbutt Ram knockouts!
+          if (!this.controller.bailedOut && !this.checkpoints.runFinished) {
+            const herdHits = this.herd.resolvePlayerCollision(
+              this.controller.position,
+              this.controller.velocity,
+              this.controller.forward,
+              this.controller.isHeadbutting(),
+            );
+            let ramCountThisTick = 0;
+            for (const herdHit of herdHits) {
+              this.controller.applyHerdBump(herdHit.pushDir, herdHit.type === 'ram');
+              if (herdHit.type === 'ram') {
+                ramCountThisTick++;
+                this.audio.playHeadbuttHit();
+                this.goatCam.addShake(0.6);
+                this.input.rumble(0.98, 0.88, 170);
+                this._emitVel.copy(this.controller.velocity).multiplyScalar(0.5);
+                this.particles.emitBurst(herdHit.position, this._emitVel, herdHit.surface, 16);
+              } else {
+                this.audio.playHoofClack(herdHit.surface, 0.7);
+                this.goatCam.addShake(0.22);
+                this.input.rumble(0.38, 0.48, 75);
+                this._emitVel.copy(herdHit.pushDir).multiplyScalar(3);
+                this.particles.emitBurst(herdHit.position, this._emitVel, herdHit.surface, 5);
               }
-              const totalGain = ev.trickBoostKmh + ev.pumpGainKmh;
-              const sub = ev.pumped
-                ? `STOMP + PUMP (+${totalGain} KM/H) · ×${mult}`
-                : `CLEAN STOMP · +${ev.trickBoostKmh} KM/H · ×${mult}`;
-              this.hud.showBanner(ev.trickLabel, sub, 1100);
-            } else if (ev.pumped) {
-              this.input.rumble(0.75, 0.6, 145);
-              const mult = this.scoreTrick('SLOPE PUMP', 200 + ev.pumpGainKmh * 3);
-              this.hud.showBanner(`SLOPE PUMP +${ev.pumpGainKmh} KM/H`, `×${mult} COMBO`, 850);
-            } else if (ev.impactSpeed > 6) {
-              const str = Math.min(0.62, ev.impactSpeed / 26);
-              this.input.rumble(str, str * 0.65, 85);
             }
-          },
-          onOutOfBounds: () => {
-            this.input.rumble(0.85, 0.6, 200);
-            this.audio.playBleat();
-            if (this.combo.bust()) {
-              this.audio.playComboBust();
+            if (ramCountThisTick > 1) {
+              const mult = this.scoreTrick(
+                `MULTI-RAM ×${ramCountThisTick}`,
+                250 * ramCountThisTick,
+              );
+              this.hud.showBanner(
+                `MULTI-RAM ×${ramCountThisTick}!`,
+                `×${mult} COMBO · +MASSIVE BOOST`,
+                950,
+              );
+            } else if (ramCountThisTick === 1) {
+              const mult = this.scoreTrick('HEADBUTT RAM', 250);
+              this.hud.showBanner('HEADBUTT RAM!', `×${mult} COMBO · +18 KM/H`, 850);
             }
-            this.hud.showWipeout('OFF CLIFF', 'Snapping back to track');
-          },
-        });
+          }
 
-        // Solid physical 28-goat herd hitboxes + multi-goat Headbutt Ram knockouts!
-        if (!this.controller.bailedOut && !this.checkpoints.runFinished) {
-          const herdHits = this.herd.resolvePlayerCollision(
+          // Update checkpoints & splits inside the fixed step for exact millisecond timing
+          const split = this.checkpoints.update(
+            this.fixedDt,
             this.controller.position,
-            this.controller.velocity,
-            this.controller.forward,
-            this.controller.isHeadbutting(),
+            this.recorder.personalBest?.splits ?? null,
           );
-          let ramCountThisTick = 0;
-          for (const herdHit of herdHits) {
-            this.controller.applyHerdBump(herdHit.pushDir, herdHit.type === 'ram');
-            if (herdHit.type === 'ram') {
-              ramCountThisTick++;
-              this.audio.playHeadbuttHit();
-              this.goatCam.addShake(0.6);
-              this.input.rumble(0.98, 0.88, 170);
-              this.particles.emitBurst(
-                herdHit.position,
-                this.controller.velocity.clone().multiplyScalar(0.5),
-                herdHit.surface,
-                16,
-              );
-            } else {
-              this.audio.playHoofClack(herdHit.surface, 0.7);
-              this.goatCam.addShake(0.22);
-              this.input.rumble(0.38, 0.48, 75);
-              this.particles.emitBurst(
-                herdHit.position,
-                herdHit.pushDir.clone().multiplyScalar(3),
-                herdHit.surface,
-                5,
+          if (split) {
+            let isNewPb = false;
+            if (split.isFinish) {
+              isNewPb = this.recorder.finishRun(split.splitTime, this.checkpoints.currentSplits);
+              if (isNewPb) {
+                this.hud.setPersonalBest(split.splitTime);
+              }
+              const { totalScore, isNewBestStyle } = this.combo.finalizeRun();
+              const medal = split.medal ?? 'NONE';
+              trackEvent('run/finish', 'Run Finished');
+              trackEvent(`run/medal/${medal.toLowerCase()}`, `Medal: ${medal}`);
+              if (isNewPb) {
+                trackEvent('run/new-pb', 'New Personal Best');
+              }
+              this.controller.enterFinishState();
+              this.goatCam.victoryOrbit = true;
+              this.showFinishCard(
+                split.splitTime,
+                medal,
+                isNewPb,
+                split.deltaVsPb,
+                totalScore,
+                isNewBestStyle,
               );
             }
+            const ahead = split.deltaVsPb === null || split.deltaVsPb <= 0;
+            this.audio.playCheckpoint(split.isFinish, ahead);
+            if (!split.isFinish) {
+              this.hud.onSplit(split);
+            }
           }
-          if (ramCountThisTick > 1) {
-            const mult = this.scoreTrick(`MULTI-RAM ×${ramCountThisTick}`, 250 * ramCountThisTick);
-            this.hud.showBanner(
-              `MULTI-RAM ×${ramCountThisTick}!`,
-              `×${mult} COMBO · +MASSIVE BOOST`,
-              950,
-            );
-          } else if (ramCountThisTick === 1) {
-            const mult = this.scoreTrick('HEADBUTT RAM', 250);
-            this.hud.showBanner('HEADBUTT RAM!', `×${mult} COMBO · +18 KM/H`, 850);
-          }
+
+          this.accumulator -= this.fixedDt;
+          steps++;
         }
 
-        // Update checkpoints & splits inside the fixed step for exact millisecond timing
-        const split = this.checkpoints.update(
-          this.fixedDt,
-          this.controller.position,
-          this.recorder.personalBest?.splits ?? null,
-        );
-        if (split) {
-          let isNewPb = false;
-          if (split.isFinish) {
-            isNewPb = this.recorder.finishRun(split.splitTime, this.checkpoints.currentSplits);
-            if (isNewPb) {
-              this.hud.setPersonalBest(split.splitTime);
-            }
-            const { totalScore, isNewBestStyle } = this.combo.finalizeRun();
-            const medal = split.medal ?? 'NONE';
-            trackEvent('run/finish', 'Run Finished');
-            trackEvent(`run/medal/${medal.toLowerCase()}`, `Medal: ${medal}`);
-            if (isNewPb) {
-              trackEvent('run/new-pb', 'New Personal Best');
-            }
-            // Proper Finish State: smooth goat deceleration + scenic Victory Orbit + Results Card!
-            this.controller.enterFinishState();
-            this.goatCam.victoryOrbit = true;
-            this.showFinishCard(
-              split.splitTime,
-              medal,
-              isNewPb,
-              split.deltaVsPb,
-              totalScore,
-              isNewBestStyle,
-            );
-          }
-          const ahead = split.deltaVsPb === null || split.deltaVsPb <= 0;
-          this.audio.playCheckpoint(split.isFinish, ahead);
-          if (!split.isFinish) {
-            this.hud.onSplit(split, isNewPb);
-          }
+        if (steps > 0) {
+          this.latchedJumpPress = false;
+          this.latchedJumpRelease = false;
+          this.latchedHeadbutt = false;
         }
 
-        this.accumulator -= this.fixedDt;
-        steps++;
-      }
-
-      // Snappy recovery: 0.55s on cliff fall, 0.85s on landing bailout (Space/R skips instantly!)
-      if (this.controller.bailedOut) {
-        const limit = this.controller.outOfBounds ? 0.55 : 0.85;
-        this.hud.updateWipeoutProgress(1 - this.controller.bailTimer / limit);
-        if (this.controller.bailTimer > limit || input.jumpJustPressed) {
-          this.resetToCheckpoint();
+        // Snappy recovery: 0.55s on cliff fall, 0.85s on landing bailout (Space/R skips instantly!)
+        if (this.controller.bailedOut) {
+          const limit = this.controller.outOfBounds ? 0.55 : 0.85;
+          this.hud.updateWipeoutProgress(1 - this.controller.bailTimer / limit);
+          if (this.controller.bailTimer > limit || input.jumpJustPressed) {
+            this.resetToCheckpoint();
+          }
         }
       }
     }
@@ -1041,15 +1074,11 @@ class ApexGoatGame {
       if (!this.started) return;
       this.audio.playHoofClack(step.surface, step.intensity);
       const count = step.surface === SurfaceType.Scree ? 5 : 2;
-      this.particles.emitBurst(
-        step.position,
-        this.snapshot.velocity.clone().multiplyScalar(-0.35),
-        step.surface,
-        count,
-      );
+      this._emitVel.copy(this.snapshot.velocity).multiplyScalar(-0.35);
+      this.particles.emitBurst(step.position, this._emitVel, step.surface, count);
     });
 
-    // Update ghost herd, particles, dynamic sun shadow anchor, camera, audio & HUD
+    // Update ghost herd, hazards, then particles (so newly emitted hazard particles update same frame!)
     this.herd.update(
       frameDt,
       this.checkpoints.runTime,
@@ -1058,7 +1087,6 @@ class ApexGoatGame {
       this.particles,
     );
     let hazardSpeedKmh = 0;
-    this.particles.update(frameDt);
     if (this.started) {
       this.carveTrails.update(frameDt, this.snapshot);
       this.onboarding.update(frameDt, this.checkpoints.nextIndex);
@@ -1097,12 +1125,13 @@ class ApexGoatGame {
         this.input.rumble(hazardRes.proximity * 0.48, hazardRes.proximity * 0.34, 95, true);
       }
     }
+    this.particles.update(frameDt);
+
     this.env.updateSunAnchor(this.snapshot.position);
     this.goatCam.update(frameDt, this.snapshot, this.rig, this.course);
     this.env.update(frameDt, this.goatCam.camera.position);
     if (this.started) {
       this.audio.updateContinuous(this.snapshot);
-      // Subtle gravel/snow haptic texture on DualSense while carving fast on loose scree!
       if (
         this.snapshot.grounded &&
         this.snapshot.surface === SurfaceType.Scree &&
@@ -1113,7 +1142,6 @@ class ApexGoatGame {
         this.input.rumble(0.05 * spdNorm, 0.18 * spdNorm, 85, true);
       }
     }
-    // Tick combo decay (paused mid-air or while actively slope-pumping so big lines stay alive!)
     if (this.started && !this.checkpoints.runFinished) {
       const holdDecay = !this.snapshot.grounded || this.snapshot.pumpingNow;
       const { bankedAmount } = this.combo.update(frameDt, holdDecay);
@@ -1122,7 +1150,8 @@ class ApexGoatGame {
       }
     }
 
-    const nearestSample = this.course.findNearestSample(this.snapshot.position);
+    const nearestSample = this.course.findNearestSample(this.snapshot.position, this._nearestOut);
+    this._nearestOut = nearestSample;
     const nextCheckpoint = this.checkpoints.runFinished
       ? null
       : (this.checkpoints.checkpoints[this.checkpoints.nextIndex] ?? null);
@@ -1157,6 +1186,7 @@ class ApexGoatGame {
       this.snapshot,
       dropMeters,
       this.currentFps,
+      frameDt,
     );
     this.hud.updateCombo(this.combo.getSnapshot());
     this.input.updateTouchVisuals(this.snapshot);

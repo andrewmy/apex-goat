@@ -44,17 +44,24 @@ interface SectionPoint {
   width: number;
   bankDeg: number;
   surface: SurfaceType;
-  wallSide: -1 | 1;
+}
+
+export interface NearestSampleResult {
+  sample: CourseSplineSample;
+  horizDistSq: number;
+}
+
+export interface InterpolatedSampleInfo {
+  width: number;
+  surface: SurfaceType;
+  hasGap: boolean;
 }
 
 export interface CourseCollision {
   readonly bvh: MeshBVH;
   readonly startPosition: THREE.Vector3;
   readonly startForward: THREE.Vector3;
-  findNearestSample(pos: THREE.Vector3): {
-    sample: CourseSplineSample;
-    horizDistSq: number;
-  };
+  findNearestSample(pos: THREE.Vector3, out?: NearestSampleResult): NearestSampleResult;
   getSurfaceForFace(faceIndex: number): SurfaceType;
 }
 
@@ -78,7 +85,6 @@ export class AlpineCourse implements CourseCollision {
   public readonly checkpoints: CheckpointDef[] = [];
   public readonly startPosition = new THREE.Vector3();
   public readonly startForward = new THREE.Vector3();
-  public readonly startUp = new THREE.Vector3(0, 1, 0);
   public readonly decorGroup = new THREE.Group();
 
   // Gap range along spline [tStart, tEnd] for the dramatic Chasm Leap
@@ -102,14 +108,12 @@ export class AlpineCourse implements CourseCollision {
         width: 11.5,
         bankDeg: 2,
         surface: SurfaceType.Turf,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(2, 622, -42),
         width: 10.5,
         bankDeg: 6,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       // 1: Razor Limestone Ledge (steep drop-ins + punchy crests!)
       {
@@ -117,21 +121,18 @@ export class AlpineCourse implements CourseCollision {
         width: 10.2,
         bankDeg: 11,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(-24, 522, -172),
         width: 9.8,
         bankDeg: 14,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(-12, 438, -240),
         width: 11.0,
         bankDeg: 10,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       // 2: Stepped Granite Rollers & Banked Switchback (generous landing aprons for flips!)
       {
@@ -139,21 +140,18 @@ export class AlpineCourse implements CourseCollision {
         width: 14.5,
         bankDeg: -10,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(34, 326, -376),
         width: 14.5,
         bankDeg: -12,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(14, 294, -444),
         width: 15.5,
         bankDeg: -6,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       // 3: THE SCREE CHUTE (huge 45°+ plunging dark-shale face — 265m vertical drop!)
       {
@@ -161,28 +159,24 @@ export class AlpineCourse implements CourseCollision {
         width: 20.5,
         bankDeg: 15,
         surface: SurfaceType.Scree,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(-52, 146, -594),
         width: 23.0,
         bankDeg: 18,
         surface: SurfaceType.Scree,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(-32, 42, -678),
         width: 22.5,
         bankDeg: 13,
         surface: SurfaceType.Scree,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(10, -16, -756),
         width: 18.5,
         bankDeg: -4,
         surface: SurfaceType.Scree,
-        wallSide: -1,
       },
       // 4: Straightened Chasm Launch -> Wide 30m Ski-Jump Snow Bowl Landing Funnel!
       {
@@ -190,21 +184,18 @@ export class AlpineCourse implements CourseCollision {
         width: 15.5,
         bankDeg: 0,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(24, -68, -884),
         width: 30.0,
         bankDeg: 4,
         surface: SurfaceType.Snow,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(16, -124, -954),
         width: 26.0,
         bankDeg: 8,
         surface: SurfaceType.Snow,
-        wallSide: -1,
       },
       // 5: Final Alpine Ridge Rollers into Finish Gate (t ~ 0.885)
       {
@@ -212,14 +203,12 @@ export class AlpineCourse implements CourseCollision {
         width: 13.5,
         bankDeg: 6,
         surface: SurfaceType.Granite,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(-14, -148, -1096),
         width: 17.5,
         bankDeg: 0,
         surface: SurfaceType.Turf,
-        wallSide: -1,
       },
       // 6: Spacious Valley Finish Meadow (wide grassy stopping bowl!)
       {
@@ -227,21 +216,18 @@ export class AlpineCourse implements CourseCollision {
         width: 26.0,
         bankDeg: 0,
         surface: SurfaceType.Turf,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(-10, -140, -1238),
         width: 30.0,
         bankDeg: 0,
         surface: SurfaceType.Turf,
-        wallSide: -1,
       },
       {
         pos: new THREE.Vector3(-8, -112, -1305),
         width: 34.0,
         bankDeg: 0,
         surface: SurfaceType.Turf,
-        wallSide: -1,
       },
     ];
 
@@ -302,7 +288,6 @@ export class AlpineCourse implements CourseCollision {
       const width = THREE.MathUtils.lerp(control[i0].width, control[i1].width, sFrac);
       const bankDeg = THREE.MathUtils.lerp(control[i0].bankDeg, control[i1].bankDeg, sFrac);
       const surface = frac < 0.5 ? control[i0].surface : control[i1].surface;
-      const wallSide = frac < 0.5 ? control[i0].wallSide : control[i1].wallSide;
       const hasGap = t > this.gapStartT && t < this.gapEndT;
 
       this.samples.push({
@@ -314,7 +299,6 @@ export class AlpineCourse implements CourseCollision {
         width,
         bankRad: THREE.MathUtils.degToRad(bankDeg),
         surface,
-        wallSide,
         hasGap,
       });
     }
@@ -328,8 +312,7 @@ export class AlpineCourse implements CourseCollision {
     const { geometry, faceSurfaces } = this.buildCliffGeometry();
     this.faceSurfaces = faceSurfaces;
 
-    this.bvh = new MeshBVH(geometry, { maxLeafTris: 8 });
-    (geometry as THREE.BufferGeometry & { boundsTree?: MeshBVH }).boundsTree = this.bvh;
+    this.bvh = new MeshBVH(geometry, { targetLeafSize: 8 });
 
     const rockTexture = options?.createRockTexture
       ? options.createRockTexture()
@@ -354,7 +337,7 @@ export class AlpineCourse implements CourseCollision {
   }
 
   /**
-   * 16-vertex alpine cross-section per station:
+   * 17-vertex alpine cross-section per station:
    * - Towering near-vertical limestone wall on inner side (+68m high)
    * - Smooth, wide climbable/wall-runnable 55°-68° banked inner ramp!
    * - Wide, carveable playable racing corridor with subtle concave dish (keeps high-speed lines natural)
@@ -381,6 +364,7 @@ export class AlpineCourse implements CourseCollision {
     const faceSurfaceList: number[] = [];
 
     const col = new THREE.Color();
+    const tmpCol = new THREE.Color();
     const tmpP = new THREE.Vector3();
     const bankedRight = new THREE.Vector3();
     const bankedUp = new THREE.Vector3();
@@ -388,14 +372,13 @@ export class AlpineCourse implements CourseCollision {
     for (let r = 0; r < rows; r++) {
       const s = this.samples[r];
       const hw = s.width * 0.5;
-      const wallDir = s.wallSide;
 
       bankedRight.copy(s.right).applyAxisAngle(s.tangent, s.bankRad);
       bankedUp.copy(s.up).applyAxisAngle(s.tangent, s.bankRad);
 
       for (let c = 0; c < cols; c++) {
-        const profileIdx = wallDir === -1 ? c : cols - 1 - c;
-        const sideSign = wallDir;
+        const profileIdx = c;
+        const sideSign = -1;
 
         let lat: number;
         let elev: number;
@@ -520,30 +503,30 @@ export class AlpineCourse implements CourseCollision {
 
         if (profileIdx <= 3 || profileIdx >= 13) {
           col.setHex(profileIdx <= 2 ? 0xa9a296 : 0x7e7a74);
-          col.lerp(new THREE.Color(0x52565f), rockGrain * 0.48);
+          col.lerp(tmpCol.setHex(0x52565f), rockGrain * 0.48);
           if (profileIdx === 1 && tmpP.y > 160) {
-            col.lerp(new THREE.Color(0xeaf2fa), 0.55);
+            col.lerp(tmpCol.setHex(0xeaf2fa), 0.55);
           }
           col.multiplyScalar(strataTint);
         } else if (profileIdx === 4 || profileIdx === 5) {
-          col.setHex(0xb8b0a1).lerp(new THREE.Color(0x88837b), rockGrain * 0.4);
+          col.setHex(0xb8b0a1).lerp(tmpCol.setHex(0x88837b), rockGrain * 0.4);
           col.multiplyScalar(strataTint);
         } else {
           switch (s.surface) {
             case SurfaceType.Granite:
-              col.setHex(0xcbc3b4).lerp(new THREE.Color(0x9b9488), rockGrain * 0.45);
-              if (profileIdx === 8) col.lerp(new THREE.Color(0xeee8db), 0.38);
+              col.setHex(0xcbc3b4).lerp(tmpCol.setHex(0x9b9488), rockGrain * 0.45);
+              if (profileIdx === 8) col.lerp(tmpCol.setHex(0xeee8db), 0.38);
               break;
             case SurfaceType.Scree:
-              col.setHex(0x50545d).lerp(new THREE.Color(0x6e6c6a), rockGrain * 0.55);
-              if (profileIdx === 8) col.lerp(new THREE.Color(0x848078), 0.3);
+              col.setHex(0x50545d).lerp(tmpCol.setHex(0x6e6c6a), rockGrain * 0.55);
+              if (profileIdx === 8) col.lerp(tmpCol.setHex(0x848078), 0.3);
               break;
             case SurfaceType.Snow:
-              col.setHex(0xeaf4fd).lerp(new THREE.Color(0xc5def4), rockGrain * 0.35);
+              col.setHex(0xeaf4fd).lerp(tmpCol.setHex(0xc5def4), rockGrain * 0.35);
               break;
             case SurfaceType.Turf:
-              col.setHex(0x597841).lerp(new THREE.Color(0x768b4a), rockGrain * 0.5);
-              if (profileIdx === 8) col.lerp(new THREE.Color(0xa29880), 0.48);
+              col.setHex(0x597841).lerp(tmpCol.setHex(0x768b4a), rockGrain * 0.5);
+              if (profileIdx === 8) col.lerp(tmpCol.setHex(0xa29880), 0.48);
               break;
           }
           if (profileIdx === 11 || profileIdx === 12) {
@@ -569,8 +552,7 @@ export class AlpineCourse implements CourseCollision {
         indices.push(a, cIdx, b);
         indices.push(a, d, cIdx);
 
-        const profileIdx = s0.wallSide === -1 ? c : cols - 2 - c;
-        const isPlayable = profileIdx >= 6 && profileIdx <= 11;
+        const isPlayable = c >= 6 && c <= 11;
         const surf = isPlayable ? s0.surface : SurfaceType.Granite;
         faceSurfaceList.push(surf, surf);
       }
@@ -613,11 +595,11 @@ export class AlpineCourse implements CourseCollision {
           const depthDark = 1.0 - ti * 0.055;
           // Natural sun-bleached alpine limestone strata + snow dusting on top edge of landing wall!
           if (ti === 0 && !faceForward && s.surface === SurfaceType.Snow) {
-            capCol.setHex(0xe5f0fa).lerp(new THREE.Color(0xbdb6aa), grain * 0.45);
+            capCol.setHex(0xe5f0fa).lerp(tmpCol.setHex(0xbdb6aa), grain * 0.45);
           } else {
             capCol
               .setHex(ti <= 1 ? 0xc2bab0 : 0xa59e94)
-              .lerp(new THREE.Color(0x7d8089), grain * 0.45)
+              .lerp(tmpCol.setHex(0x7d8089), grain * 0.45)
               .multiplyScalar(strataBand * depthDark);
           }
           colors.push(capCol.r, capCol.g, capCol.b);
@@ -673,7 +655,7 @@ export class AlpineCourse implements CourseCollision {
           positions.push(vx, ravineY, vz);
           uvs.push(c * 0.6, rowIdx * 0.2);
           const gNoise = smoothNoise3(vx * 0.1, ravineY * 0.1, vz * 0.1);
-          gCol.setHex(c <= 3 ? 0xa39c91 : 0x7b7e86).lerp(new THREE.Color(0x636873), gNoise * 0.5);
+          gCol.setHex(c <= 3 ? 0xa39c91 : 0x7b7e86).lerp(tmpCol.setHex(0x636873), gNoise * 0.5);
           colors.push(gCol.r, gCol.g, gCol.b);
         }
       }
@@ -803,73 +785,122 @@ export class AlpineCourse implements CourseCollision {
     const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 2.5, 5);
     const flagGeo = new THREE.PlaneGeometry(0.95, 0.52);
     const stoneGeo = new THREE.DodecahedronGeometry(0.45, 0);
+    const gatePoleGeo = new THREE.CylinderGeometry(0.12, 0.15, 6.2, 6);
+    const bannerGeo = new THREE.PlaneGeometry(1.5, 2.5);
+    const beaconGeo = new THREE.OctahedronGeometry(0.32, 0);
+
+    const cairnMatrices: THREE.Matrix4[] = [];
+    const trailPoleMatrices: THREE.Matrix4[] = [];
+    const trailFlagMatrices: THREE.Matrix4[] = [];
+    const gatePoleMatrices: THREE.Matrix4[] = [];
+    const cpBeaconMatrices: THREE.Matrix4[] = [];
+    const finishBeaconMatrices: THREE.Matrix4[] = [];
+    const cpBannerMatrices: THREE.Matrix4[] = [];
+    const finishBannerMatrices: THREE.Matrix4[] = [];
+
+    const dummy = new THREE.Object3D();
+    const bankedRight = new THREE.Vector3();
+    const basePos = new THREE.Vector3();
+    const lookTarget = new THREE.Vector3();
 
     for (let i = 10; i < this.samples.length - 8; i += 14) {
       const s = this.samples[i];
       if (s.hasGap) continue;
 
-      const dropSide = -s.wallSide;
-      const offset = (s.width * 0.5 + 0.55) * dropSide;
-      const basePos = s.position.clone().addScaledVector(s.right, offset);
+      bankedRight.copy(s.right).applyAxisAngle(s.tangent, s.bankRad);
+      const offset = s.width * 0.5 + 0.55;
+      basePos.copy(s.position).addScaledVector(bankedRight, offset);
 
       for (let k = 0; k < 3; k++) {
-        const rock = new THREE.Mesh(stoneGeo, cairnMat);
         const scale = 1.0 - k * 0.26;
-        rock.scale.set(scale * 1.1, scale * 0.65, scale);
-        rock.position.copy(basePos).add(new THREE.Vector3(0, 0.45 + k * 0.34, 0));
-        rock.rotation.y = i * 1.3 + k;
-        this.decorGroup.add(rock);
+        dummy.position.set(basePos.x, basePos.y + 0.45 + k * 0.34, basePos.z);
+        dummy.rotation.set(0, i * 1.3 + k, 0);
+        dummy.scale.set(scale * 1.1, scale * 0.65, scale);
+        dummy.updateMatrix();
+        cairnMatrices.push(dummy.matrix.clone());
       }
 
       if (i % 28 === 10) {
-        const pole = new THREE.Mesh(poleGeo, poleMat);
-        pole.position.copy(basePos).add(new THREE.Vector3(0, 1.5, 0));
-        this.decorGroup.add(pole);
+        dummy.position.set(basePos.x, basePos.y + 1.5, basePos.z);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        trailPoleMatrices.push(dummy.matrix.clone());
 
-        const flag = new THREE.Mesh(flagGeo, this.flagMat);
-        flag.position.copy(basePos).add(new THREE.Vector3(0.45, 2.45, 0));
-        flag.rotation.y = Math.atan2(s.tangent.x, s.tangent.z) + 0.3;
-        this.decorGroup.add(flag);
+        const yaw = Math.atan2(s.tangent.x, s.tangent.z) + 0.3;
+        dummy.position.set(
+          basePos.x + Math.cos(yaw) * 0.45,
+          basePos.y + 2.45,
+          basePos.z - Math.sin(yaw) * 0.45,
+        );
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        trailFlagMatrices.push(dummy.matrix.clone());
       }
     }
 
-    const gatePoleGeo = new THREE.CylinderGeometry(0.12, 0.15, 6.2, 6);
-    const bannerGeo = new THREE.PlaneGeometry(1.5, 2.5);
-    const beaconGeo = new THREE.OctahedronGeometry(0.32, 0);
-
     for (const cp of this.checkpoints) {
+      const s = this.getSampleAt(cp.t);
+      bankedRight.copy(s.right).applyAxisAngle(s.tangent, s.bankRad);
       const halfSpan = Math.min(cp.width * 0.48, 9.5);
-      const mat = cp.isFinish ? this.finishFlagMat : this.flagMat;
-      const bMat = cp.isFinish ? this.finishBeaconMat : this.beaconMat;
 
       for (const side of [-1, 1]) {
-        const p = cp.position.clone().addScaledVector(cp.right, side * halfSpan);
-        const pole = new THREE.Mesh(gatePoleGeo, poleMat);
-        pole.position.copy(p).add(new THREE.Vector3(0, 2.9, 0));
-        pole.castShadow = true;
-        this.decorGroup.add(pole);
+        basePos.copy(cp.position).addScaledVector(bankedRight, side * halfSpan);
 
-        const beacon = new THREE.Mesh(beaconGeo, bMat);
-        beacon.position.copy(p).add(new THREE.Vector3(0, 6.18, 0));
-        this.decorGroup.add(beacon);
+        dummy.position.set(basePos.x, basePos.y + 2.9, basePos.z);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        gatePoleMatrices.push(dummy.matrix.clone());
 
-        const banner = new THREE.Mesh(bannerGeo, mat);
-        banner.position
-          .copy(p)
-          .add(new THREE.Vector3(0, 4.4, 0))
-          .addScaledVector(cp.right, -side * 0.78);
-        banner.lookAt(banner.position.clone().add(cp.forward));
-        this.decorGroup.add(banner);
+        dummy.position.set(basePos.x, basePos.y + 6.18, basePos.z);
+        dummy.updateMatrix();
+        (cp.isFinish ? finishBeaconMatrices : cpBeaconMatrices).push(dummy.matrix.clone());
+
+        dummy.position
+          .set(basePos.x, basePos.y + 4.4, basePos.z)
+          .addScaledVector(bankedRight, -side * 0.78);
+        lookTarget.copy(dummy.position).add(cp.forward);
+        dummy.lookAt(lookTarget);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        (cp.isFinish ? finishBannerMatrices : cpBannerMatrices).push(dummy.matrix.clone());
       }
 
       if (cp.isFinish) {
         const barGeo = new THREE.BoxGeometry(halfSpan * 2 + 0.4, 0.6, 0.38);
         const bar = new THREE.Mesh(barGeo, this.finishFlagMat);
-        bar.position.copy(cp.position).add(new THREE.Vector3(0, 5.8, 0));
-        bar.lookAt(bar.position.clone().add(cp.forward));
+        bar.position.set(cp.position.x, cp.position.y + 5.8, cp.position.z);
+        bar.lookAt(lookTarget.copy(bar.position).add(cp.forward));
         this.decorGroup.add(bar);
       }
     }
+
+    const addInstanced = (
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      matrices: THREE.Matrix4[],
+      castShadow = false,
+    ) => {
+      if (matrices.length === 0) return;
+      const mesh = new THREE.InstancedMesh(geo, mat, matrices.length);
+      mesh.castShadow = castShadow;
+      for (let i = 0; i < matrices.length; i++) {
+        mesh.setMatrixAt(i, matrices[i]);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      this.decorGroup.add(mesh);
+    };
+
+    addInstanced(stoneGeo, cairnMat, cairnMatrices);
+    addInstanced(poleGeo, poleMat, trailPoleMatrices);
+    addInstanced(flagGeo, this.flagMat, trailFlagMatrices);
+    addInstanced(gatePoleGeo, poleMat, gatePoleMatrices, true);
+    addInstanced(beaconGeo, this.beaconMat, cpBeaconMatrices);
+    addInstanced(beaconGeo, this.finishBeaconMat, finishBeaconMatrices);
+    addInstanced(bannerGeo, this.flagMat, cpBannerMatrices);
+    addInstanced(bannerGeo, this.finishFlagMat, finishBannerMatrices);
   }
 
   /** Boosts checkpoint banner & pole beacon glow so gates cut dramatically through storm/twilight */
@@ -894,7 +925,8 @@ export class AlpineCourse implements CourseCollision {
     outTangent: THREE.Vector3,
     outRight: THREE.Vector3,
     outUp: THREE.Vector3,
-  ): { width: number; surface: SurfaceType; hasGap: boolean } {
+    outInfo?: InterpolatedSampleInfo,
+  ): InterpolatedSampleInfo {
     const clamped = THREE.MathUtils.clamp(t, 0, 1);
     const fIdx = clamped * (this.samples.length - 1);
     const i0 = Math.min(this.samples.length - 1, Math.floor(fIdx));
@@ -908,18 +940,21 @@ export class AlpineCourse implements CourseCollision {
     outRight.lerpVectors(a.right, b.right, frac).normalize();
     outUp.lerpVectors(a.up, b.up, frac).normalize();
 
-    return {
-      width: THREE.MathUtils.lerp(a.width, b.width, frac),
-      surface: frac < 0.5 ? a.surface : b.surface,
-      hasGap: a.hasGap || b.hasGap,
-    };
+    const width = THREE.MathUtils.lerp(a.width, b.width, frac);
+    const surface = frac < 0.5 ? a.surface : b.surface;
+    const hasGap = a.hasGap || b.hasGap;
+
+    if (outInfo) {
+      outInfo.width = width;
+      outInfo.surface = surface;
+      outInfo.hasGap = hasGap;
+      return outInfo;
+    }
+    return { width, surface, hasGap };
   }
 
   /** Fast lookup of the nearest course centerline sample (by horizontal distance) */
-  public findNearestSample(pos: THREE.Vector3): {
-    sample: CourseSplineSample;
-    horizDistSq: number;
-  } {
+  public findNearestSample(pos: THREE.Vector3, out?: NearestSampleResult): NearestSampleResult {
     let bestIdx = 0;
     let bestDistSq = Infinity;
     // Stride-4 coarse scan then local refinement -> ~100 checks total (< 0.01ms)
@@ -945,7 +980,13 @@ export class AlpineCourse implements CourseCollision {
         bestIdx = i;
       }
     }
-    return { sample: this.samples[bestIdx], horizDistSq: bestDistSq };
+    const sample = this.samples[bestIdx];
+    if (out) {
+      out.sample = sample;
+      out.horizDistSq = bestDistSq;
+      return out;
+    }
+    return { sample, horizDistSq: bestDistSq };
   }
 
   public getSurfaceForFace(faceIndex: number): SurfaceType {

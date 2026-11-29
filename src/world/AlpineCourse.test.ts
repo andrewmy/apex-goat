@@ -103,15 +103,53 @@ describe('AlpineCourse', () => {
     }
   });
 
-  it('falls back to Granite for out-of-range face indices and clamps weather glow', () => {
+  it('falls back to Granite for out-of-range face indices, clamps weather glow, uses instanced landmarks, and emits no MeshBVH deprecation warnings', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const course = new AlpineCourse(new THREE.Scene());
+    expect(warnSpy).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
 
     expect(course.getSurfaceForFace(-1)).toBe(SurfaceType.Granite);
     expect(course.getSurfaceForFace(course.faceSurfaces.length)).toBe(SurfaceType.Granite);
     expect(Object.values(SurfaceType)).toContain(course.getSurfaceForFace(0));
 
-    // setWeatherGlow should safely accept out-of-range intensities
-    expect(() => course.setWeatherGlow(-5)).not.toThrow();
-    expect(() => course.setWeatherGlow(5)).not.toThrow();
+    // Visual landmarks should be instanced into a tiny number of draw calls (<= 12) instead of ~157 meshes
+    expect(course.decorGroup.children.length).toBeLessThanOrEqual(12);
+    expect(course.decorGroup.children.some((c) => c instanceof THREE.InstancedMesh)).toBe(true);
+
+    // setWeatherGlow should clamp out-of-range intensities cleanly
+    course.setWeatherGlow(-5);
+    const lowGlow = (course as unknown as { beaconMat: THREE.MeshStandardMaterial }).beaconMat
+      .emissiveIntensity;
+    course.setWeatherGlow(0);
+    expect(
+      (course as unknown as { beaconMat: THREE.MeshStandardMaterial }).beaconMat.emissiveIntensity,
+    ).toBeCloseTo(lowGlow, 5);
+
+    course.setWeatherGlow(5);
+    const highGlow = (course as unknown as { beaconMat: THREE.MeshStandardMaterial }).beaconMat
+      .emissiveIntensity;
+    course.setWeatherGlow(1);
+    expect(
+      (course as unknown as { beaconMat: THREE.MeshStandardMaterial }).beaconMat.emissiveIntensity,
+    ).toBeCloseTo(highGlow, 5);
+    expect(highGlow).toBeGreaterThan(lowGlow);
+  });
+
+  it('reuses caller-supplied out objects in getInterpolatedSampleAt and findNearestSample', () => {
+    const course = new AlpineCourse(new THREE.Scene());
+    const outPos = new THREE.Vector3();
+    const outTan = new THREE.Vector3();
+    const outRight = new THREE.Vector3();
+    const outUp = new THREE.Vector3();
+    const infoOut = { width: 0, surface: SurfaceType.Granite, hasGap: false };
+    const returned = course.getInterpolatedSampleAt(0.5, outPos, outTan, outRight, outUp, infoOut);
+    expect(returned).toBe(infoOut);
+    expect(infoOut.width).toBeGreaterThan(0);
+
+    const nearestOut = { sample: course.samples[0], horizDistSq: 0 };
+    const nearest = course.findNearestSample(course.startPosition, nearestOut);
+    expect(nearest).toBe(nearestOut);
+    expect(nearestOut.horizDistSq).toBeGreaterThanOrEqual(0);
   });
 });

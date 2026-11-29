@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import { describe, expect, it, vi } from 'vitest';
-import { CourseSplineSample, GoatPhysicsSnapshot, InputState, SurfaceType } from '../types';
+import { CourseSplineSample, createEmptySnapshot, InputState, SurfaceType } from '../types';
 import { CourseCollision } from '../world/AlpineCourse';
 import { GoatController, JumpEvent, LandingEvent } from './GoatController';
 
@@ -33,43 +33,8 @@ function makeInput(overrides: Partial<InputState> = {}): InputState {
     mapToggleJustPressed: false,
     hazardTriggerJustPressed: false,
     screenshotJustPressed: false,
+    confirmJustPressed: false,
     ...overrides,
-  };
-}
-
-function makeEmptySnapshot(): GoatPhysicsSnapshot {
-  return {
-    position: new THREE.Vector3(),
-    velocity: new THREE.Vector3(),
-    forward: new THREE.Vector3(0, 0, -1),
-    up: new THREE.Vector3(0, 1, 0),
-    speed: 0,
-    grounded: false,
-    crouching: false,
-    crouchAmount: 0,
-    jumpCharge: 0,
-    pumpBoostFlash: 0,
-    pumpingNow: false,
-    pumpReady: false,
-    lastPumpGainKmh: 0,
-    slopeDeg: 0,
-    surface: SurfaceType.Turf,
-    groundNormal: new THREE.Vector3(0, 1, 0),
-    wallRunning: false,
-    wallNormal: new THREE.Vector3(),
-    wallSide: 0,
-    steerAngle: 0,
-    bailedOut: false,
-    bailTimer: 0,
-    outOfBounds: false,
-    airTime: 0,
-    gaitPhase: 0,
-    headbuttAnim: 0,
-    bleatAnim: 0,
-    apexBleatReady: false,
-    flipAngle: 0,
-    spinAngle: 0,
-    exposureHeight: 0,
   };
 }
 
@@ -133,7 +98,6 @@ function makeSyntheticCourse(options?: {
         width: 20,
         bankRad: 0,
         surface,
-        wallSide: -1,
         hasGap: false,
       };
       return { sample, horizDistSq: pos.x * pos.x };
@@ -431,7 +395,7 @@ describe('GoatController', () => {
     ctrl.prevUp.set(0, 1, 0);
     ctrl.up.set(0, 1, 0);
 
-    const snap = makeEmptySnapshot();
+    const snap = createEmptySnapshot();
     ctrl.getInterpolatedSnapshot(0.5, snap);
     expect(snap.position.x).toBeCloseTo(5);
     expect(snap.position.y).toBeCloseTo(2);
@@ -439,5 +403,98 @@ describe('GoatController', () => {
     expect(snap.forward.length()).toBeCloseTo(1);
     expect(snap.forward.x).toBeCloseTo(Math.SQRT1_2, 4);
     expect(snap.forward.z).toBeCloseTo(-Math.SQRT1_2, 4);
+  });
+
+  it('resets airTime on micro-hop landings so small bumps do not accumulate into air tricks', () => {
+    const ctrl = new GoatController(makeSyntheticCourse());
+    stepN(ctrl, 20, makeInput());
+    expect(ctrl.grounded).toBe(true);
+
+    // Simulate a brief 0.05s micro-hop landing (<= 0.1s)
+    ctrl.grounded = false;
+    ctrl.airTime = 0.05;
+    ctrl.position.y = 0.88;
+    ctrl.velocity.set(0, -1.5, -5);
+    stepN(ctrl, 4, makeInput());
+    expect(ctrl.grounded).toBe(true);
+    expect(ctrl.airTime).toBe(0);
+  });
+
+  it('keeps bailed-out goat ungrounded, integrates tumble rotation, and avoids double-firing OOB on landing bailout', () => {
+    // 1. Hazard wipeout integrates flipAngle/spinAngle and never re-grounds during bailout
+    const ctrl = new GoatController(makeSyntheticCourse());
+    stepN(ctrl, 20, makeInput());
+    ctrl.triggerHazardWipeout(new THREE.Vector3(1, 0, 0));
+    stepN(ctrl, 45, makeInput());
+    expect(ctrl.bailedOut).toBe(true);
+    expect(ctrl.grounded).toBe(false);
+    expect(ctrl.wallRunning).toBe(false);
+    expect(Math.abs(ctrl.flipAngle) + Math.abs(ctrl.spinAngle)).toBeGreaterThan(0.5);
+
+    // 2. Landing bailout near a deep drop must not fall through to onOutOfBounds on the same tick
+    const dropCtrl = new GoatController(makeSyntheticCourse({ slopeDeg: 0, sampleY: 100 }));
+    dropCtrl.resetTo(new THREE.Vector3(0, 1.0, 0), new THREE.Vector3(0, 0, -1));
+    dropCtrl.velocity.set(0, -42, 0);
+    dropCtrl.airTime = 1.0;
+    const onLand = vi.fn();
+    const onOutOfBounds = vi.fn();
+    // Run 6 ticks so exposureTick hits % 6 === 0 right around landing
+    stepN(dropCtrl, 10, makeInput(), { onLand, onOutOfBounds });
+    expect(onLand).toHaveBeenCalled();
+    expect(dropCtrl.bailedOut).toBe(true);
+    expect(dropCtrl.outOfBounds).toBe(false);
+    expect(onOutOfBounds).not.toHaveBeenCalled();
+  });
+
+  it('clears exposureHeight, surface, and recent crouch state in resetTo(), blocks bleats while bailed/finished, and triggers headbutt lunge', () => {
+    const ctrl = new GoatController(makeSyntheticCourse({ surface: SurfaceType.Snow }));
+    stepN(ctrl, 20, makeInput({ crouchHeld: true }));
+    ctrl.exposureHeight = 140;
+    expect(ctrl.surface).toBe(SurfaceType.Snow);
+
+    ctrl.resetTo(new THREE.Vector3(0, 2, 0), new THREE.Vector3(0, 0, -1));
+    expect(ctrl.exposureHeight).toBe(0);
+    expect(ctrl.surface).toBe(SurfaceType.Turf);
+
+    // Headbutt lunge fires callback and adds forward velocity with cooldown
+    const onHeadbuttStart = vi.fn();
+    stepN(ctrl, 60, makeInput());
+    expect(ctrl.grounded).toBe(true);
+    const fwdBefore = ctrl.velocity.dot(ctrl.forward);
+    ctrl.step(FIXED_DT, makeInput({ headbuttJustPressed: true }), { onHeadbuttStart });
+    expect(onHeadbuttStart).toHaveBeenCalledTimes(1);
+    expect(ctrl.isHeadbutting()).toBe(true);
+    expect(ctrl.velocity.dot(ctrl.forward)).toBeGreaterThan(fwdBefore + 4.0);
+    // Cooldown prevents immediate re-trigger
+    ctrl.step(FIXED_DT, makeInput({ headbuttJustPressed: true }), { onHeadbuttStart });
+    expect(onHeadbuttStart).toHaveBeenCalledTimes(1);
+
+    // Bleat is ignored while bailed out or in finished mode
+    ctrl.grounded = false;
+    ctrl.airTime = 0.5;
+    ctrl.enterFinishState();
+    expect(ctrl.triggerBleat(3)).toBe('normal');
+    ctrl.resetTo(new THREE.Vector3(0, 2, 0), new THREE.Vector3(0, 0, -1));
+    ctrl.triggerHazardWipeout(new THREE.Vector3(1, 0, 0));
+    ctrl.airTime = 0.5;
+    expect(ctrl.triggerBleat(3)).toBe('normal');
+  });
+
+  it('clears pumpReady during wall-running and does not over-depenetrate across floor triangle seams', () => {
+    const wallCtrl = new GoatController(makeSyntheticCourse({ wallAtX: -2 }));
+    wallCtrl.resetTo(new THREE.Vector3(-1.45, 15, -20), new THREE.Vector3(0, 0, -1));
+    wallCtrl.velocity.set(-3, 0, -18);
+    wallCtrl.pumpReady = true;
+    stepN(wallCtrl, 6, makeInput({ throttle: 1 }));
+    expect(wallCtrl.wallRunning).toBe(true);
+    expect(wallCtrl.pumpReady).toBe(false);
+
+    // Sitting right on a shared diagonal seam (x = 0, z = 0 of PlaneGeometry 4x8) must rest cleanly at y = bodyRadius + capsuleHalfHeight (~0.84)
+    const seamCtrl = new GoatController(makeSyntheticCourse({ slopeDeg: 0 }));
+    seamCtrl.resetTo(new THREE.Vector3(0, 0.72, 0), new THREE.Vector3(0, 0, -1));
+    seamCtrl.velocity.set(0, -1, 0);
+    seamCtrl.step(FIXED_DT, makeInput());
+    expect(seamCtrl.position.y).toBeCloseTo(0.84, 1);
+    expect(seamCtrl.position.y).toBeLessThan(0.95);
   });
 });
