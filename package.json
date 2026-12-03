@@ -22,7 +22,7 @@
     "three-mesh-bvh": "^0.9.18"
   },
   "devDependencies": {
-    "@types/node": "^26.6.10",
+    "@types/node": "^26.6.11",
     "@types/three": "^0.187.0",
     "@vitest/coverage-v8": "^5.1.2",
     "happy-dom": "^21.0.4",
