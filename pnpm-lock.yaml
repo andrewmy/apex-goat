@@ -12,8 +12,8 @@ importers:
         specifier: ^0.187.0
         version: 0.187.0
       three-mesh-bvh:
-        specifier: ^0.9.18
-        version: 0.9.18(three@0.187.0)
+        specifier: ^0.10.0
+        version: 0.10.0(three@0.187.0)
     devDependencies:
       '@types/node':
         specifier: ^26.6.10
@@ -868,8 +868,8 @@ packages:
   std-env@4.3.0:
     resolution: {integrity: sha512-OtU/EgQ1kIm5KwqQpBC6ZEMXrZRui11w8zgfTWp8cdO9B8OaPsbA8bTHO2P+HNo1VlUTGMVBwPhydu6poeXiag==}
 
-  three-mesh-bvh@0.9.18:
-    resolution: {integrity: sha512-S76hOBnsSG4jsuEyCu98K63klONG4NwJANabPY1LUD5l7oUgu2xtKC0IwnX/XyPzo4YZ1D7ZU+gHVA479UdQmA==}
+  three-mesh-bvh@0.10.0:
+    resolution: {integrity: sha512-QHKCD67pgd7YkAcPa4rvuPJjeUm1shFKcFSW8QqnJ0t2uhwi+yyadLpDWI8t0VQsivfFjhVCYvf6rVk9Z0R1gQ==}
     peerDependencies:
       three: '>= 0.159.0'
 
@@ -1586,7 +1586,7 @@ snapshots:
 
   std-env@4.3.0: {}
 
-  three-mesh-bvh@0.9.18(three@0.187.0):
+  three-mesh-bvh@0.10.0(three@0.187.0):
     dependencies:
       three: 0.187.0
 
