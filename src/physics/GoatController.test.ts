@@ -3,7 +3,7 @@ import { MeshBVH } from 'three-mesh-bvh';
 import { describe, expect, it, vi } from 'vitest';
 import { CourseSplineSample, createEmptySnapshot, InputState, SurfaceType } from '../types';
 import { CourseCollision } from '../world/AlpineCourse';
-import { GoatController, JumpEvent, LandingEvent } from './GoatController';
+import { GoatController, JumpEvent, LandingEvent, TrickWhooshEvent } from './GoatController';
 
 const FIXED_DT = 1 / 120;
 
@@ -496,5 +496,110 @@ describe('GoatController', () => {
     seamCtrl.step(FIXED_DT, makeInput());
     expect(seamCtrl.position.y).toBeCloseTo(0.84, 1);
     expect(seamCtrl.position.y).toBeLessThan(0.95);
+  });
+
+  it('ramps spin/flip acceleration organically, conserves momentum on tuck, fires whooshes, winds out smoothly on landing, and interpolates snapshots', () => {
+    const snap = createEmptySnapshot();
+
+    // 1. Ease-in acceleration curve, whoosh events, and 360 completion within ~0.8s uncrouched
+    const ctrl = new GoatController(makeSyntheticCourse());
+    ctrl.resetTo(new THREE.Vector3(0, 80, 0), new THREE.Vector3(0, 0, -1));
+    ctrl.airTime = 0.2;
+    const whooshes: TrickWhooshEvent[] = [];
+
+    stepN(ctrl, 10, makeInput({ airSpin: -1 }), { onTrickWhoosh: (e) => whooshes.push(e) });
+    ctrl.getInterpolatedSnapshot(1, snap);
+    const earlyVel = snap.spinVel;
+    expect(earlyVel).toBeGreaterThan(0.3);
+    expect(earlyVel).toBeLessThan(2.5);
+
+    stepN(ctrl, 86, makeInput({ airSpin: -1 }), { onTrickWhoosh: (e) => whooshes.push(e) });
+    ctrl.getInterpolatedSnapshot(1, snap);
+    const peakVel = snap.spinVel;
+    expect(peakVel).toBeGreaterThan(earlyVel * 4);
+    expect(Math.abs(ctrl.spinAngle) + 1.05).toBeGreaterThanOrEqual(Math.PI * 2);
+    expect(whooshes.some((w) => w.axis === 'spin' && w.halfTurns >= 1)).toBe(true);
+
+    // 2. Conservation of angular momentum: tucking mid-spin boosts spinVel even while coasting, and untucking slows it
+    const beforeTuckVel = snap.spinVel;
+    stepN(ctrl, 10, makeInput({ airSpin: 0, crouchHeld: true }));
+    ctrl.getInterpolatedSnapshot(1, snap);
+    const tuckedVel = snap.spinVel;
+    expect(tuckedVel).toBeGreaterThan(beforeTuckVel);
+
+    stepN(ctrl, 10, makeInput({ airSpin: 0, crouchHeld: false }));
+    ctrl.getInterpolatedSnapshot(1, snap);
+    expect(snap.spinVel).toBeLessThan(tuckedVel * 0.8);
+
+    // 3. Takeoff pre-spin gives immediate angular velocity when jumping while holding airSpin
+    const jumpCtrl = new GoatController(makeSyntheticCourse());
+    stepN(jumpCtrl, 20, makeInput());
+    expect(jumpCtrl.grounded).toBe(true);
+    jumpCtrl.step(FIXED_DT, makeInput({ jumpJustPressed: true, airSpin: 1 }));
+    jumpCtrl.getInterpolatedSnapshot(1, snap);
+    expect(jumpCtrl.grounded).toBe(false);
+    expect(snap.spinVel).toBeLessThan(-1.0);
+
+    // 4. Damped spring coast & smooth landing wind-out (plus snapshot interpolation)
+    const landCtrl = new GoatController(makeSyntheticCourse({ slopeDeg: 20 }));
+    landCtrl.resetTo(new THREE.Vector3(0, 6.0, 0), new THREE.Vector3(0, 0, -1));
+    landCtrl.velocity.set(0, -1, -10);
+    landCtrl.airTime = 0.4;
+    landCtrl.spinAngle = Math.PI * 2 - 0.5;
+    stepN(landCtrl, 36, makeInput());
+    expect(landCtrl.grounded).toBe(false);
+    // Spring assist should pull closer to 2*PI without snapping
+    expect(Math.abs(Math.PI * 2 - landCtrl.spinAngle)).toBeLessThan(0.35);
+
+    // Force a clean landing with residual spin (~0.5 rad) and verify gradual grounded wind-out
+    const windCtrl = new GoatController(makeSyntheticCourse({ slopeDeg: 20 }));
+    windCtrl.resetTo(new THREE.Vector3(0, 2.0, 0), new THREE.Vector3(0, 0, -1));
+    windCtrl.velocity.set(0, -15, -10);
+    windCtrl.airTime = 0.5;
+    windCtrl.spinAngle = Math.PI * 2 + 0.5;
+    windCtrl.flipAngle = 0.35;
+
+    let landed = false;
+    for (let i = 0; i < 30; i++) {
+      windCtrl.step(FIXED_DT, makeInput(), {
+        onLand: () => {
+          landed = true;
+        },
+      });
+      if (landed) break;
+    }
+    expect(landed).toBe(true);
+    windCtrl.getInterpolatedSnapshot(1, snap);
+    const initialResidual = snap.landSpinOffset;
+    expect(Math.abs(initialResidual)).toBeGreaterThan(0.2);
+    expect(Math.abs(snap.landFlipOffset)).toBeGreaterThan(0.15);
+
+    // Snapshot interpolation midpoint between prevLandSpinOffset and landSpinOffset
+    windCtrl.step(FIXED_DT, makeInput());
+    const snapMid = createEmptySnapshot();
+    const snapEnd = createEmptySnapshot();
+    windCtrl.getInterpolatedSnapshot(0.5, snapMid);
+    windCtrl.getInterpolatedSnapshot(1.0, snapEnd);
+    expect(Math.abs(snapMid.landSpinOffset - snapEnd.landSpinOffset)).toBeGreaterThan(1e-4);
+
+    // Over grounded steps, residual wind-out settles cleanly toward 0
+    stepN(windCtrl, 60, makeInput());
+    windCtrl.getInterpolatedSnapshot(1, snap);
+    expect(Math.abs(snap.landSpinOffset)).toBeLessThan(0.05);
+    expect(Math.abs(snap.landFlipOffset)).toBeLessThan(0.05);
+
+    // 5. Snapshot interpolation for airborne spinAngle & flipAngle
+    const interpCtrl = new GoatController(makeSyntheticCourse());
+    interpCtrl.resetTo(new THREE.Vector3(0, 60, 0), new THREE.Vector3(0, 0, -1));
+    interpCtrl.airTime = 0.5;
+    interpCtrl.spinAngle = 1.0;
+    interpCtrl.flipAngle = 0.6;
+    interpCtrl.step(FIXED_DT, makeInput({ airSpin: -1, airPitch: 1 }));
+    interpCtrl.getInterpolatedSnapshot(0.5, snapMid);
+    interpCtrl.getInterpolatedSnapshot(1.0, snapEnd);
+    expect(snapMid.spinAngle).toBeGreaterThan(1.0);
+    expect(snapMid.spinAngle).toBeLessThan(snapEnd.spinAngle);
+    expect(snapMid.flipAngle).toBeGreaterThan(0.6);
+    expect(snapMid.flipAngle).toBeLessThan(snapEnd.flipAngle);
   });
 });

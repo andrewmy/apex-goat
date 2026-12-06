@@ -654,6 +654,31 @@ export class GoatAudio {
     });
   }
 
+  /** Speed-scaled air-whoosh cue when whipping through mid-air spin/flip half-turns */
+  public playSpinWhoosh(intensity: number, isFlip = false): void {
+    if (!this.canPlay() || intensity <= 0) return;
+    const i = Math.min(1, Math.max(0.25, intensity));
+    if (isFlip) {
+      this.playNoiseBurst({
+        filterType: 'bandpass',
+        freq: 200 + i * 140,
+        endFreq: 560 + i * 520,
+        q: 2.0,
+        gain: 0.1 + i * 0.11,
+        duration: 0.16 + (1 - i) * 0.08,
+      });
+    } else {
+      this.playNoiseBurst({
+        filterType: 'bandpass',
+        freq: 260 + i * 180,
+        endFreq: 760 + i * 680,
+        q: 2.4,
+        gain: 0.09 + i * 0.11,
+        duration: 0.14 + (1 - i) * 0.08,
+      });
+    }
+  }
+
   /** Meaty horn-crack + sub-bass punch + sample-accurate startled victim bleat! */
   public playHeadbuttHit(): void {
     if (!this.canPlay()) return;

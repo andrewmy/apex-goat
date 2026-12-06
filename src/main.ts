@@ -880,6 +880,9 @@ class ApexGoatGame {
               this.goatCam.addShake(0.18);
               this.input.rumble(0.18, 0.35, 65);
             },
+            onTrickWhoosh: (ev) => {
+              this.audio.playSpinWhoosh(ev.intensity, ev.axis === 'flip');
+            },
             onJump: (ev) => {
               this.audio.playJump(ev.wallKick ? 0.9 : ev.charge);
               this._emitPos.copy(ev.position);

@@ -117,11 +117,18 @@ describe('GoatAudio', () => {
     audio.playHoofClack(SurfaceType.Granite, 0.8);
     audio.playJump(0.5);
     audio.playApexBleat();
+    audio.playSpinWhoosh(0.8, false);
+    audio.playSpinWhoosh(0.7, true);
     expect(counts.osc).toBe(0);
     expect(counts.bufferSrc).toBe(baseSrc);
 
     // Unmuted & running -> spawns nodes and reuses shared echo bus (0 new DelayNodes)
     audio.setMuted(false);
+    const srcBeforeWhoosh = counts.bufferSrc;
+    audio.playSpinWhoosh(0.8, false);
+    audio.playSpinWhoosh(0.7, true);
+    expect(counts.bufferSrc).toBe(srcBeforeWhoosh + 2);
+
     audio.playHoofClack(SurfaceType.Granite, 0.8);
     audio.playJump(0.5);
     audio.playLanding(12, true);

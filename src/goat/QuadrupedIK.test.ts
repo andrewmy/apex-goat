@@ -143,5 +143,36 @@ describe('QuadrupedIK', () => {
     expect(rig.goproMount.visible).toBe(false);
     rig.setFirstPersonMode(false);
     expect(rig.goproMount.visible).toBe(true);
+
+    // Secondary spin motion: subtle cork bank, head/neck lead, tail whip, and grounded wind-out
+    ik.update(
+      1 / 60,
+      makeSnapshot({
+        grounded: false,
+        spinAngle: 2.2,
+        spinVel: 8.5,
+        flipVel: 4.0,
+      }),
+    );
+    expect(rig.bodyPivot.rotation.z).toBeGreaterThan(0.04);
+    expect(rig.bodyPivot.rotation.z).toBeLessThan(0.15);
+    expect(rig.neckPivot.rotation.y).toBeGreaterThan(0.02);
+    expect(rig.neckPivot.rotation.y).toBeLessThan(0.1);
+    expect(rig.headPivot.rotation.y).toBeGreaterThan(0);
+    expect(rig.headPivot.rotation.y).toBeLessThan(0.1);
+    expect(rig.tailPivot.rotation.y).toBeLessThan(-0.08);
+    expect(rig.tailPivot.rotation.y).toBeGreaterThan(-0.25);
+    assertAllJointRotationsFinite(rig);
+
+    ik.update(
+      1 / 60,
+      makeSnapshot({
+        grounded: true,
+        landSpinOffset: 0.42,
+        landFlipOffset: -0.18,
+      }),
+    );
+    expect(rig.bodyPivot.rotation.y).toBeCloseTo(0.42, 4);
+    assertAllJointRotationsFinite(rig);
   });
 });

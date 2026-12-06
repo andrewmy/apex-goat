@@ -23,6 +23,12 @@ export interface JumpEvent {
   wallKick: boolean;
 }
 
+export interface TrickWhooshEvent {
+  axis: 'spin' | 'flip';
+  intensity: number; // 0.25..1
+  halfTurns: number; // 1, 2, 3...
+}
+
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 /**
@@ -78,6 +84,20 @@ export class GoatController {
   public spinAngle = 0; // accumulated 360 spin (radians)
   private flipVel = 0;
   private spinVel = 0;
+  private prevFlipAngle = 0;
+  private prevSpinAngle = 0;
+  private landSpinOffset = 0;
+  private prevLandSpinOffset = 0;
+  private landSpinVel = 0;
+  private landFlipOffset = 0;
+  private prevLandFlipOffset = 0;
+  private landFlipVel = 0;
+  private spinHoldTime = 0;
+  private flipHoldTime = 0;
+  private airTuckAmount = 0;
+  private preWoundAirTrick = false;
+  private spinWhooshHalf = 0;
+  private flipWhooshHalf = 0;
 
   private coyoteTimer = 0;
   private wallCoyoteTimer = 0;
@@ -175,6 +195,20 @@ export class GoatController {
     this.spinAngle = 0;
     this.flipVel = 0;
     this.spinVel = 0;
+    this.prevFlipAngle = 0;
+    this.prevSpinAngle = 0;
+    this.landSpinOffset = 0;
+    this.prevLandSpinOffset = 0;
+    this.landSpinVel = 0;
+    this.landFlipOffset = 0;
+    this.prevLandFlipOffset = 0;
+    this.landFlipVel = 0;
+    this.spinHoldTime = 0;
+    this.flipHoldTime = 0;
+    this.airTuckAmount = 0;
+    this.preWoundAirTrick = false;
+    this.spinWhooshHalf = 0;
+    this.flipWhooshHalf = 0;
     this.slopeDeg = 0;
   }
 
@@ -254,11 +288,16 @@ export class GoatController {
       onJump?: (e: JumpEvent) => void;
       onOutOfBounds?: () => void;
       onHeadbuttStart?: () => void;
+      onTrickWhoosh?: (e: TrickWhooshEvent) => void;
     },
   ): void {
     this.prevPosition.copy(this.position);
     this.prevForward.copy(this.forward);
     this.prevUp.copy(this.up);
+    this.prevFlipAngle = this.flipAngle;
+    this.prevSpinAngle = this.spinAngle;
+    this.prevLandSpinOffset = this.landSpinOffset;
+    this.prevLandFlipOffset = this.landFlipOffset;
 
     this.pumpBoostFlash = Math.max(0, this.pumpBoostFlash - dt * 1.9);
     this.justJumpedTimer = Math.max(0, this.justJumpedTimer - dt);
@@ -373,7 +412,7 @@ export class GoatController {
       this.velocity.addScaledVector(this.wallNormal, -6.0 * dt);
       this.airTime = Math.min(this.airTime, 0.25);
     } else {
-      this.stepAir(dt, input);
+      this.stepAir(dt, input, callbacks?.onTrickWhoosh);
     }
 
     // Coyote windows for ledges & wall-kicks
@@ -382,7 +421,7 @@ export class GoatController {
 
     // Execute Athletic Goat Jump OR Repeatable Steep-Cliff Wall-Kick!
     if (this.jumpBufferTimer > 0 && (this.coyoteTimer > 0 || this.wallCoyoteTimer > 0)) {
-      this.executeJump(surfCfg.jumpMul, callbacks?.onJump);
+      this.executeJump(surfCfg.jumpMul, input, callbacks?.onJump);
     }
 
     // Cap terminal velocity at 52 m/s (187 km/h!)
@@ -412,6 +451,30 @@ export class GoatController {
       this.spinAngle *= Math.max(0, 1 - dt * 20);
       this.flipVel = 0;
       this.spinVel = 0;
+      this.spinHoldTime = 0;
+      this.flipHoldTime = 0;
+      this.airTuckAmount = 0;
+      this.preWoundAirTrick = false;
+      this.spinWhooshHalf = 0;
+      this.flipWhooshHalf = 0;
+
+      // Critically-damped landing wind-out for crisp touchdown with zero wobble
+      if (this.landSpinOffset !== 0 || this.landSpinVel !== 0) {
+        this.landSpinVel += (-130 * this.landSpinOffset - 24 * this.landSpinVel) * dt;
+        this.landSpinOffset += this.landSpinVel * dt;
+        if (Math.abs(this.landSpinOffset) < 0.002 && Math.abs(this.landSpinVel) < 0.01) {
+          this.landSpinOffset = 0;
+          this.landSpinVel = 0;
+        }
+      }
+      if (this.landFlipOffset !== 0 || this.landFlipVel !== 0) {
+        this.landFlipVel += (-145 * this.landFlipOffset - 26 * this.landFlipVel) * dt;
+        this.landFlipOffset += this.landFlipVel * dt;
+        if (Math.abs(this.landFlipOffset) < 0.002 && Math.abs(this.landFlipVel) < 0.01) {
+          this.landFlipOffset = 0;
+          this.landFlipVel = 0;
+        }
+      }
     }
 
     // Visual UP vector: cleanly follows slope normal (clamped slightly for pleasant camera/rig feel)
@@ -479,10 +542,58 @@ export class GoatController {
     return THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(normalY, -1, 1)));
   }
 
-  private autoUprightAngle(angle: number, dt: number): number {
-    const twoPi = Math.PI * 2;
-    const err = Math.round(angle / twoPi) * twoPi - angle;
-    return Math.abs(err) < 1.15 ? angle + err * Math.min(1, dt * 7.5) : angle;
+  private stepTrickAxis(
+    angle: number,
+    vel: number,
+    holdTime: number,
+    cmd: number,
+    inertia: number,
+    baseMaxVel: number,
+    baseAccel: number,
+    maxCap: number,
+    phaseModAmp: number,
+    dt: number,
+  ): { angle: number; vel: number; holdTime: number } {
+    let nextVel = vel;
+    let nextHold = holdTime;
+
+    if (Math.abs(cmd) > 0.22) {
+      if (nextVel !== 0 && Math.sign(cmd) !== Math.sign(nextVel)) {
+        // Counter-torque reversal: reset ramp and apply brisk braking torque
+        nextHold = 0;
+        nextVel += Math.sign(cmd) * ((baseAccel * 1.35) / inertia) * dt;
+      } else {
+        nextHold = Math.min(1.0, nextHold + dt);
+        const u = THREE.MathUtils.clamp(nextHold / 0.34, 0, 1);
+        const ramp = 0.2 + 0.8 * u * u;
+
+        const targetVel = THREE.MathUtils.clamp((cmd * baseMaxVel) / inertia, -maxCap, maxCap);
+        const diff = targetVel - nextVel;
+        const headroom = Math.min(1, Math.abs(diff) / (baseMaxVel * 0.45) + 0.25);
+        const maxStep = ((baseAccel * ramp) / inertia) * headroom * dt;
+        nextVel += THREE.MathUtils.clamp(diff, -maxStep, maxStep);
+      }
+    } else {
+      nextHold = Math.max(0, nextHold - dt * 6.0);
+      const drag = THREE.MathUtils.lerp(2.2, 0.9, this.airTuckAmount);
+      nextVel *= Math.max(0, 1 - drag * dt);
+
+      // Damped spring landing-spot assist when within ~66 deg of upright
+      const twoPi = Math.PI * 2;
+      const err = Math.round(angle / twoPi) * twoPi - angle;
+      if (Math.abs(err) < 1.15 && Math.abs(nextVel) < 6.5) {
+        nextVel += (err * 18.0 - nextVel * 5.2) * dt;
+      }
+    }
+
+    const speedBlend = THREE.MathUtils.clamp((Math.abs(nextVel) - 1.5) / 3.0, 0, 1);
+    const phaseMul = 1 - phaseModAmp * speedBlend * Math.cos(angle);
+
+    return {
+      angle: angle + nextVel * phaseMul * dt,
+      vel: nextVel,
+      holdTime: nextHold,
+    };
   }
 
   private findNearestCached(): NearestSampleResult {
@@ -555,32 +666,91 @@ export class GoatController {
     this.velocity.addScaledVector(this.groundNormal, -stickForce * dt);
   }
 
-  private stepAir(dt: number, input: InputState): void {
+  private stepAir(
+    dt: number,
+    input: InputState,
+    onTrickWhoosh?: (e: TrickWhooshEvent) => void,
+  ): void {
     this.activeGroundPump = Math.max(0, this.activeGroundPump - dt * 5.0);
     this.pumpReady = this.airTime > 0.16 && this.velocity.y < 1.5 && !this.crouching;
     this.velocity.y -= (this.crouching ? 52.0 : 31.5) * dt;
     this.airTime += dt;
 
-    if (this.airTime > 0.12) {
-      const tuckSpinMul = this.crouching ? 1.2 : 1.0;
-      if (Math.abs(input.airPitch) > 0.22) {
-        const targetFlipVel = input.airPitch * 7.6 * tuckSpinMul;
-        this.flipVel += (targetFlipVel - this.flipVel) * Math.min(1, dt * 14);
-      } else {
-        this.flipVel *= Math.max(0, 1 - dt * 8);
-        this.flipAngle = this.autoUprightAngle(this.flipAngle, dt);
+    // Quickly decay any residual grounded wind-out once back in the air
+    const airDecay = Math.max(0, 1 - dt * 18);
+    this.landSpinOffset *= airDecay;
+    this.landSpinVel *= airDecay;
+    this.landFlipOffset *= airDecay;
+    this.landFlipVel *= airDecay;
+
+    // Smoothly track tuck state and conserve angular momentum (I1 * w1 = I2 * w2)
+    const prevTuck = this.airTuckAmount;
+    const targetTuck = this.crouching ? 1 : 0;
+    this.airTuckAmount += (targetTuck - this.airTuckAmount) * Math.min(1, dt * 14);
+    const prevSpinI = THREE.MathUtils.lerp(1.0, 0.68, prevTuck);
+    const nextSpinI = THREE.MathUtils.lerp(1.0, 0.68, this.airTuckAmount);
+    const prevFlipI = THREE.MathUtils.lerp(1.0, 0.72, prevTuck);
+    const nextFlipI = THREE.MathUtils.lerp(1.0, 0.72, this.airTuckAmount);
+
+    if (Math.abs(nextSpinI - prevSpinI) > 1e-5) {
+      this.spinVel = THREE.MathUtils.clamp((this.spinVel * prevSpinI) / nextSpinI, -16.5, 16.5);
+    }
+    if (Math.abs(nextFlipI - prevFlipI) > 1e-5) {
+      this.flipVel = THREE.MathUtils.clamp((this.flipVel * prevFlipI) / nextFlipI, -14.5, 14.5);
+    }
+
+    if (this.airTime > (this.preWoundAirTrick ? 0.05 : 0.12)) {
+      const flipRes = this.stepTrickAxis(
+        this.flipAngle,
+        this.flipVel,
+        this.flipHoldTime,
+        input.airPitch,
+        nextFlipI,
+        10.0,
+        34.0,
+        14.5,
+        0.18,
+        dt,
+      );
+      this.flipAngle = flipRes.angle;
+      this.flipVel = flipRes.vel;
+      this.flipHoldTime = flipRes.holdTime;
+
+      const spinRes = this.stepTrickAxis(
+        this.spinAngle,
+        this.spinVel,
+        this.spinHoldTime,
+        -input.airSpin,
+        nextSpinI,
+        12.0,
+        38.0,
+        16.5,
+        0.2,
+        dt,
+      );
+      this.spinAngle = spinRes.angle;
+      this.spinVel = spinRes.vel;
+      this.spinHoldTime = spinRes.holdTime;
+
+      const spinHalves = Math.floor(Math.abs(this.spinAngle) / Math.PI);
+      if (spinHalves > this.spinWhooshHalf && Math.abs(this.spinVel) > 2.2) {
+        this.spinWhooshHalf = spinHalves;
+        onTrickWhoosh?.({
+          axis: 'spin',
+          intensity: THREE.MathUtils.clamp(Math.abs(this.spinVel) / 13.5, 0.25, 1),
+          halfTurns: spinHalves,
+        });
       }
 
-      if (Math.abs(input.airSpin) > 0.22) {
-        const targetSpinVel = -input.airSpin * 8.6 * tuckSpinMul;
-        this.spinVel += (targetSpinVel - this.spinVel) * Math.min(1, dt * 13);
-      } else {
-        this.spinVel *= Math.max(0, 1 - dt * 8);
-        this.spinAngle = this.autoUprightAngle(this.spinAngle, dt);
+      const flipHalves = Math.floor(Math.abs(this.flipAngle) / Math.PI);
+      if (flipHalves > this.flipWhooshHalf && Math.abs(this.flipVel) > 2.2) {
+        this.flipWhooshHalf = flipHalves;
+        onTrickWhoosh?.({
+          axis: 'flip',
+          intensity: THREE.MathUtils.clamp(Math.abs(this.flipVel) / 11.5, 0.25, 1),
+          halfTurns: flipHalves,
+        });
       }
-
-      this.flipAngle += this.flipVel * dt;
-      this.spinAngle += this.spinVel * dt;
     }
 
     this._tmpA.copy(this.forward).setY(0);
@@ -595,7 +765,7 @@ export class GoatController {
     this.velocity.multiplyScalar(Math.max(0, 1 - 0.04 * dt));
   }
 
-  private executeJump(jumpMul: number, onJump?: (e: JumpEvent) => void): void {
+  private executeJump(jumpMul: number, input: InputState, onJump?: (e: JumpEvent) => void): void {
     const steepWallKick = this.grounded && this.slopeDeg >= 40 && this.velocity.length() >= 6.0;
     const isWallKick = (!this.grounded && this.wallCoyoteTimer > 0) || steepWallKick;
     const chargeBonus = 1.0 + this.jumpCharge * 0.22;
@@ -630,6 +800,20 @@ export class GoatController {
     }
 
     const usedCharge = this.jumpCharge;
+    const hasPreSpin = Math.abs(input.airSpin) > 0.22;
+    const hasPreFlip = Math.abs(input.airPitch) > 0.22;
+    if (hasPreSpin) {
+      this.spinVel = -input.airSpin * (1.4 + usedCharge * 1.2);
+      this.spinHoldTime = 0.04;
+    }
+    if (hasPreFlip) {
+      this.flipVel = input.airPitch * (1.2 + usedCharge * 1.0);
+      this.flipHoldTime = 0.04;
+    }
+    this.preWoundAirTrick = hasPreSpin || hasPreFlip;
+    this.spinWhooshHalf = 0;
+    this.flipWhooshHalf = 0;
+
     this.coyoteTimer = 0;
     this.grounded = false;
     this.jumpBufferTimer = 0;
@@ -652,11 +836,16 @@ export class GoatController {
 
     const twoPi = Math.PI * 2;
     const nearestFlipMultiple = Math.round(this.flipAngle / twoPi) * twoPi;
-    const flipUprightErr = Math.abs(this.flipAngle - nearestFlipMultiple);
+    const flipResidual = this.flipAngle - nearestFlipMultiple;
+    const flipUprightErr = Math.abs(flipResidual);
+    const nearestSpinMultiple = Math.round(this.spinAngle / twoPi) * twoPi;
+    const spinResidual = this.spinAngle - nearestSpinMultiple;
     const attemptedFlip = Math.abs(this.flipAngle) > 1.35;
     const completedFlips = Math.floor((Math.abs(this.flipAngle) + 0.95) / twoPi);
     const completedSpins = Math.floor((Math.abs(this.spinAngle) + 1.05) / twoPi);
     const trickBail = attemptedFlip && flipUprightErr > 1.38;
+    const willBail =
+      trickBail || (impactNormalSpeed > 36 && !pumpInputActive && this.slopeDeg < 16);
 
     let trickLabel: string | null = null;
     let trickBoostKmh = 0;
@@ -679,12 +868,27 @@ export class GoatController {
             : `${spinStr} SPIN!`;
     }
 
+    if (!willBail) {
+      this.landSpinOffset = THREE.MathUtils.clamp(spinResidual, -0.85, 0.85);
+      this.landSpinVel = THREE.MathUtils.clamp(this.spinVel * 0.15, -2.5, 2.5);
+      this.prevLandSpinOffset = this.landSpinOffset;
+      this.landFlipOffset = THREE.MathUtils.clamp(flipResidual, -0.35, 0.35);
+      this.landFlipVel = THREE.MathUtils.clamp(this.flipVel * 0.12, -2.0, 2.0);
+      this.prevLandFlipOffset = this.landFlipOffset;
+    }
+
     this.flipAngle = 0;
     this.spinAngle = 0;
     this.flipVel = 0;
     this.spinVel = 0;
+    this.spinHoldTime = 0;
+    this.flipHoldTime = 0;
+    this.airTuckAmount = 0;
+    this.preWoundAirTrick = false;
+    this.spinWhooshHalf = 0;
+    this.flipWhooshHalf = 0;
 
-    if (trickBail || (impactNormalSpeed > 36 && !pumpInputActive && this.slopeDeg < 16)) {
+    if (willBail) {
       this.triggerBailout(false);
       onLand?.({
         position: this.position.clone(),
@@ -1022,8 +1226,12 @@ export class GoatController {
       this.airTime >= 0.22 &&
       this.velocity.y > -8 &&
       this.apexBleatCooldown <= 0;
-    out.flipAngle = this.flipAngle;
-    out.spinAngle = this.spinAngle;
+    out.flipAngle = THREE.MathUtils.lerp(this.prevFlipAngle, this.flipAngle, alpha);
+    out.spinAngle = THREE.MathUtils.lerp(this.prevSpinAngle, this.spinAngle, alpha);
+    out.flipVel = this.flipVel;
+    out.spinVel = this.spinVel;
+    out.landSpinOffset = THREE.MathUtils.lerp(this.prevLandSpinOffset, this.landSpinOffset, alpha);
+    out.landFlipOffset = THREE.MathUtils.lerp(this.prevLandFlipOffset, this.landFlipOffset, alpha);
     out.exposureHeight = this.exposureHeight;
   }
 }

@@ -87,6 +87,10 @@ export interface GoatPhysicsSnapshot {
   apexBleatReady: boolean;
   flipAngle: number; // accumulated mid-air pitch flip radians (+ frontflip, - backflip)
   spinAngle: number; // accumulated mid-air 360 spin radians
+  flipVel: number; // current mid-air flip angular velocity (rad/s, + frontflip / - backflip)
+  spinVel: number; // current mid-air spin angular velocity (rad/s, + left / - right)
+  landSpinOffset: number; // residual grounded spin wind-out (radians)
+  landFlipOffset: number; // residual grounded flip pitch wind-out (radians)
   exposureHeight: number; // estimated cliff drop distance right beside player
 }
 
@@ -166,6 +170,10 @@ export function createEmptySnapshot(): GoatPhysicsSnapshot {
     apexBleatReady: false,
     flipAngle: 0,
     spinAngle: 0,
+    flipVel: 0,
+    spinVel: 0,
+    landSpinOffset: 0,
+    landFlipOffset: 0,
     exposureHeight: 0,
   };
 }

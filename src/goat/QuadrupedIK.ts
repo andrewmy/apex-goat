@@ -107,7 +107,11 @@ export class QuadrupedIK {
 
     this.rig.bodyPivot.position.y = 0.88 - crouchDrop + gallopBounce;
     const wallLean = snap.wallRunning ? -snap.wallSide * 0.42 : 0;
-    this.rig.bodyPivot.rotation.z = -snap.steerAngle * (0.15 + 0.16 * speedNorm) + wallLean;
+    const spinVelNorm = !snap.grounded ? THREE.MathUtils.clamp(snap.spinVel / 10, -1, 1) : 0;
+    const flipVelNorm = !snap.grounded ? THREE.MathUtils.clamp(snap.flipVel / 9, -1, 1) : 0;
+    const spinBank = spinVelNorm * 0.09;
+    this.rig.bodyPivot.rotation.z =
+      -snap.steerAngle * (0.15 + 0.16 * speedNorm) + wallLean + spinBank;
 
     // Pitch body subtly during gallop, aerial dive tuck, headbutt charge, or FULL 360° mid-air flips & spins!
     const aerialDivePitch = !snap.grounded && snap.crouching ? -0.35 : 0;
@@ -116,26 +120,41 @@ export class QuadrupedIK {
       : THREE.MathUtils.clamp(snap.velocity.y * 0.03, -0.45, 0.45) + aerialDivePitch;
     // Note: in Three.js local space (-Z forward), negative X rotation pitches nose DOWN (frontflip!)
     this.rig.bodyPivot.rotation.order = 'YXZ';
-    this.rig.bodyPivot.rotation.y = snap.grounded ? 0 : snap.spinAngle;
+    this.rig.bodyPivot.rotation.y = snap.grounded ? snap.landSpinOffset : snap.spinAngle;
     this.rig.bodyPivot.rotation.x =
       airPitch -
       snap.crouchAmount * 0.1 -
       snap.headbuttAnim * 0.22 -
-      (snap.grounded ? 0 : snap.flipAngle);
+      (snap.grounded ? snap.landFlipOffset : snap.flipAngle);
 
-    // Neck & Head lunge forward with horns lowered during a Headbutt Ram, or tilt proudly skyward on Bleat!
-    this.rig.neckPivot.rotation.x = -snap.headbuttAnim * 0.52 + snap.bleatAnim * 0.28;
+    // Neck & Head lunge forward with horns lowered during a Headbutt Ram, tilt on Bleat, and subtly lead spins/flips!
+    this.rig.neckPivot.rotation.y = spinVelNorm * 0.06;
+    this.rig.neckPivot.rotation.x =
+      -snap.headbuttAnim * 0.52 + snap.bleatAnim * 0.28 - flipVelNorm * 0.05;
     this.rig.neckPivot.position.z = -0.45 - snap.headbuttAnim * 0.16;
 
-    // 3. Head & Horn Stabilization (mountain goats keep their heads eerily level!)
-    const targetHeadYaw = -snap.steerAngle * 0.42;
+    // 3. Head & Horn Stabilization + Subtle Spin Lead / Landing Spotting
+    const twoPi = Math.PI * 2;
+    const spinRem = !snap.grounded
+      ? snap.spinAngle - Math.round(snap.spinAngle / twoPi) * twoPi
+      : snap.landSpinOffset;
+    const spotYaw = !snap.grounded
+      ? -Math.sin(spinRem) * 0.12
+      : -THREE.MathUtils.clamp(snap.landSpinOffset, -0.6, 0.6) * 0.2;
+
+    const targetHeadYaw = THREE.MathUtils.clamp(
+      -snap.steerAngle * 0.42 + spinVelNorm * 0.14 + spotYaw,
+      -0.45,
+      0.45,
+    );
     const slopePitchComp = THREE.MathUtils.clamp((snap.slopeDeg / 90) * 0.45, -0.35, 0.45);
     const targetHeadPitch =
       -airPitch * 0.65 +
       slopePitchComp * 0.35 +
       Math.sin(snap.gaitPhase * Math.PI * 2 + 0.4) * 0.045 * speedNorm -
       snap.headbuttAnim * 0.45 +
-      snap.bleatAnim * 0.38;
+      snap.bleatAnim * 0.38 -
+      flipVelNorm * 0.11;
     const targetHeadRoll = snap.steerAngle * 0.18;
 
     const smooth = Math.min(1, dt * 16);
@@ -150,7 +169,12 @@ export class QuadrupedIK {
     this.rig.rightEar.rotation.y = earSweep - earFlutter;
     this.rig.leftEar.rotation.z = 0.12 - speedNorm * 0.22;
     this.rig.rightEar.rotation.z = -0.12 + speedNorm * 0.22;
-    this.rig.tailPivot.rotation.x = 0.25 + Math.sin(snap.gaitPhase * 9) * 0.22;
+    this.rig.tailPivot.rotation.y = -spinVelNorm * 0.18;
+    this.rig.tailPivot.rotation.x =
+      0.25 +
+      Math.sin(snap.gaitPhase * 9) * 0.22 +
+      Math.abs(spinVelNorm) * 0.08 +
+      flipVelNorm * 0.07;
 
     // Update world matrices so hip transforms are accurate for raycast IK
     this.rig.root.updateMatrixWorld(true);
@@ -174,9 +198,18 @@ export class QuadrupedIK {
       leg.hip.getWorldPosition(this._hipWorld);
 
       if (!snap.grounded && !snap.wallRunning) {
-        // Mid-air pose: tucked tight when holding SHIFT for Aerial Dive, stretched when soaring!
-        const tuckScale = snap.crouching ? 0.55 : 1.0;
+        // Mid-air pose: tucked tight when diving/spinning rapidly, stretched when soaring!
+        const rotSpeedNorm = THREE.MathUtils.clamp(
+          (Math.abs(snap.spinVel) + Math.abs(snap.flipVel)) / 12,
+          0,
+          1,
+        );
+        const tuckScale = (snap.crouching ? 0.55 : 1.0) * (1 - rotSpeedNorm * 0.1);
         const reach = (leg.isFront ? -0.34 : 0.36) * tuckScale;
+        const spinTuckLift = rotSpeedNorm * 0.04;
+        const legX =
+          leg.hipLocalOffset.x * (snap.crouching ? 0.9 : 1.0) +
+          (leg.isFront ? 1 : -1) * spinVelNorm * 0.03;
         const tuck = leg.isFront
           ? -0.44 +
             (snap.crouching ? 0.14 : 0) +
@@ -184,7 +217,7 @@ export class QuadrupedIK {
           : -0.56 +
             (snap.crouching ? 0.16 : 0) -
             THREE.MathUtils.clamp(snap.velocity.y * 0.015, -0.12, 0.15);
-        this._targetLocal.set(leg.hipLocalOffset.x, tuck, leg.hipLocalOffset.z + reach);
+        this._targetLocal.set(legX, tuck + spinTuckLift, leg.hipLocalOffset.z + reach);
         this.solveTwoBoneLeg(leg, this._targetLocal);
         st.wasSwing = true;
         continue;
