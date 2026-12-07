@@ -12,6 +12,9 @@ const MIN_EXP_GAIN = 0.001;
 export class GoatAudio {
   private static readonly MUTE_STORAGE_KEY = 'apex-goat-audio-muted-v1';
   private static readonly BASE_GAIN = 0.62;
+  private static readonly PINBALL_DING_NOTES: readonly number[] = [
+    880, 987.77, 1108.73, 1318.51, 1479.98, 1760,
+  ];
 
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
@@ -503,6 +506,8 @@ export class GoatAudio {
     peakGain: number;
     duckSec: number;
     echo?: boolean;
+    dryGain?: number;
+    echoGain?: number;
     delaySec?: number;
   }): void {
     if (!this.canPlay() || !this.ctx || !this.masterGain) return;
@@ -563,9 +568,25 @@ export class GoatAudio {
     subOsc.connect(f1);
     f1.connect(f2);
     f2.connect(env);
-    env.connect(this.masterGain);
+    let dryGainNode: GainNode | null = null;
+    if (opts.dryGain !== undefined) {
+      dryGainNode = this.ctx.createGain();
+      dryGainNode.gain.value = opts.dryGain;
+      env.connect(dryGainNode);
+      dryGainNode.connect(this.masterGain);
+    } else {
+      env.connect(this.masterGain);
+    }
+    let echoGainNode: GainNode | null = null;
     if (opts.echo && this.canyonEchoIn) {
-      env.connect(this.canyonEchoIn);
+      if (opts.echoGain !== undefined) {
+        echoGainNode = this.ctx.createGain();
+        echoGainNode.gain.value = opts.echoGain;
+        env.connect(echoGainNode);
+        echoGainNode.connect(this.canyonEchoIn);
+      } else {
+        env.connect(this.canyonEchoIn);
+      }
     }
 
     const stopAt = now + opts.duration + 0.04;
@@ -579,6 +600,8 @@ export class GoatAudio {
         f1.disconnect();
         f2.disconnect();
         env.disconnect();
+        dryGainNode?.disconnect();
+        echoGainNode?.disconnect();
       },
       { once: true },
     );
@@ -651,6 +674,95 @@ export class GoatAudio {
       q: 2.0,
       gain: 0.22,
       duration: 0.16,
+    });
+  }
+
+  /** Crisp, higher-pitched lateral horn-whip whoosh when initiating a Side-Swipe */
+  public playSideSwipeSwing(): void {
+    if (!this.canPlay()) return;
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 520,
+      endFreq: 210,
+      q: 2.6,
+      gain: 0.24,
+      duration: 0.11,
+    });
+    this.playTone({
+      type: 'triangle',
+      startFreq: 520,
+      endFreq: 210,
+      gain: 0.08,
+      duration: 0.11,
+    });
+  }
+
+  /** Panicked Doppler pitch-drop bleat routed heavily into the shared canyon echo bus */
+  public playCliffPuntBleat(): void {
+    this.playVocalBleat({
+      basePitch: 410 + Math.random() * 25,
+      pitchRise: 1.04,
+      pitchFall: 0.57,
+      riseAt: 0.06,
+      duration: 0.65,
+      sustainAt: 0.28,
+      vibRate: 26,
+      vibDepth: 32,
+      f1Start: 1080,
+      f1Peak: 1180,
+      f1End: 620,
+      f1Q: 2.4,
+      f1Gain: 10,
+      f2Freq: 2200,
+      f2Q: 1.8,
+      peakGain: 0.56,
+      duckSec: 0.7,
+      echo: true,
+      dryGain: 0.38,
+      echoGain: 1.15,
+    });
+  }
+
+  /** Crisp double-clack horn crunch + subtle rising pinball ding when punted goats bowl through packs */
+  public playPinballClack(chainStep = 1): void {
+    if (!this.canPlay()) return;
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 1850,
+      q: 3.2,
+      gain: 0.24,
+      duration: 0.055,
+    });
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 2350,
+      q: 3.0,
+      gain: 0.2,
+      duration: 0.055,
+      delay: 0.065,
+    });
+    this.playTone({
+      type: 'triangle',
+      startFreq: 280,
+      endFreq: 130,
+      gain: 0.16,
+      duration: 0.12,
+    });
+    const notes = GoatAudio.PINBALL_DING_NOTES;
+    const idx = Math.max(0, Math.min(notes.length - 1, chainStep - 1));
+    const dingNote = notes[idx];
+    this.playTone({
+      type: 'sine',
+      startFreq: dingNote,
+      endFreq: dingNote * 1.015,
+      gain: 0.13,
+      duration: 0.24,
+    });
+    this.playTone({
+      type: 'triangle',
+      startFreq: dingNote * 2,
+      gain: 0.045,
+      duration: 0.12,
     });
   }
 

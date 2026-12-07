@@ -38,8 +38,8 @@ describe('PebbleParticles & CarveTrails', () => {
     particles.update(0.016);
     expect(mesh.instanceMatrix.version).toBe(vAfterReset);
 
-    // Natural expiry returns to idle
-    particles.emitBurst(origin, bias, SurfaceType.Snow, 8);
+    // Natural expiry returns to idle (and optional colorOverrideHex works cleanly)
+    particles.emitBurst(origin, bias, SurfaceType.Snow, 8, 0xf4efe4);
     particles.update(2.0); // exceeds max life (1.0s)
     const vAfterExpiry = mesh.instanceMatrix.version;
     particles.update(0.016);

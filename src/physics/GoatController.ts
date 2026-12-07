@@ -78,6 +78,8 @@ export class GoatController {
   public headbuttTimer = 0;
   public headbuttCooldown = 0;
   public headbuttAnim = 0;
+  public headbuttSide: -1 | 0 | 1 = 0;
+  public headbuttSideAnim = 0;
   public bleatAnim = 0;
   public apexBleatCooldown = 0;
   public flipAngle = 0; // + frontflip, - backflip (radians)
@@ -189,6 +191,8 @@ export class GoatController {
     this.headbuttTimer = 0;
     this.headbuttCooldown = 0;
     this.headbuttAnim = 0;
+    this.headbuttSide = 0;
+    this.headbuttSideAnim = 0;
     this.bleatAnim = 0;
     this.apexBleatCooldown = 0;
     this.flipAngle = 0;
@@ -287,7 +291,7 @@ export class GoatController {
       onLand?: (e: LandingEvent) => void;
       onJump?: (e: JumpEvent) => void;
       onOutOfBounds?: () => void;
-      onHeadbuttStart?: () => void;
+      onHeadbuttStart?: (side: -1 | 0 | 1) => void;
       onTrickWhoosh?: (e: TrickWhooshEvent) => void;
     },
   ): void {
@@ -302,11 +306,19 @@ export class GoatController {
     this.pumpBoostFlash = Math.max(0, this.pumpBoostFlash - dt * 1.9);
     this.justJumpedTimer = Math.max(0, this.justJumpedTimer - dt);
     this.headbuttTimer = Math.max(0, this.headbuttTimer - dt);
+    if (this.headbuttTimer <= 0) {
+      this.headbuttSide = 0;
+    }
     this.headbuttCooldown = Math.max(0, this.headbuttCooldown - dt);
     this.bleatAnim = Math.max(0, this.bleatAnim - dt * 2.2);
     this.apexBleatCooldown = Math.max(0, this.apexBleatCooldown - dt);
     const targetHeadbuttAnim = this.headbuttTimer > 0 ? 1 : 0;
     this.headbuttAnim += (targetHeadbuttAnim - this.headbuttAnim) * Math.min(1, dt * 24);
+    const targetHeadbuttSide = this.headbuttTimer > 0 ? this.headbuttSide : 0;
+    this.headbuttSideAnim += (targetHeadbuttSide - this.headbuttSideAnim) * Math.min(1, dt * 26);
+    if (this.headbuttTimer <= 0 && Math.abs(this.headbuttSideAnim) < 0.005) {
+      this.headbuttSideAnim = 0;
+    }
 
     if (this.bailedOut) {
       this.stepBailout(dt);
@@ -343,12 +355,29 @@ export class GoatController {
       this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
     }
 
-    // Trigger Headbutt Ram lunge (snappy forward horn-charge burst!)
+    // Trigger Headbutt Ram (forward) or Directional Side-Swipe (left/right lateral horn whip!)
     if (input.headbuttJustPressed && this.headbuttCooldown <= 0) {
-      this.headbuttTimer = 0.28;
-      this.headbuttCooldown = 0.55;
-      this.velocity.addScaledVector(this.forward, this.grounded ? 4.8 : 3.2);
-      callbacks?.onHeadbuttStart?.();
+      const side: -1 | 0 | 1 = Math.abs(input.steer) > 0.35 ? (input.steer < 0 ? -1 : 1) : 0;
+      this.headbuttSide = side;
+      if (side === 0) {
+        this.headbuttTimer = 0.28;
+        this.headbuttCooldown = 0.55;
+        this.velocity.addScaledVector(this.forward, this.grounded ? 4.8 : 3.2);
+      } else {
+        this.headbuttTimer = 0.26;
+        this.headbuttCooldown = 0.48;
+        this._right.crossVectors(this.forward, WORLD_UP);
+        if (this._right.lengthSq() < 1e-5) {
+          this._right.set(1, 0, 0);
+        } else {
+          this._right.normalize();
+        }
+        const sideImpulse = this.grounded ? 3.8 : 2.6;
+        const fwdImpulse = this.grounded ? 2.2 : 1.6;
+        this.velocity.addScaledVector(this._right, side * sideImpulse);
+        this.velocity.addScaledVector(this.forward, fwdImpulse);
+      }
+      callbacks?.onHeadbuttStart?.(side);
     }
 
     this.crouching = input.crouchHeld;
@@ -1218,6 +1247,8 @@ export class GoatController {
     out.airTime = this.airTime;
     out.gaitPhase = this.gaitPhase;
     out.headbuttAnim = this.headbuttAnim;
+    out.headbuttSide = this.headbuttSide;
+    out.headbuttSideAnim = this.headbuttSideAnim;
     out.bleatAnim = this.bleatAnim;
     out.apexBleatReady =
       !this.grounded &&

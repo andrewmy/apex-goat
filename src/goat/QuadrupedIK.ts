@@ -110,8 +110,11 @@ export class QuadrupedIK {
     const spinVelNorm = !snap.grounded ? THREE.MathUtils.clamp(snap.spinVel / 10, -1, 1) : 0;
     const flipVelNorm = !snap.grounded ? THREE.MathUtils.clamp(snap.flipVel / 9, -1, 1) : 0;
     const spinBank = spinVelNorm * 0.09;
+    const swipe = snap.headbuttSideAnim;
+    const swipeAbs = Math.abs(swipe);
+    const fwdRam = snap.headbuttAnim * (1 - swipeAbs * 0.75);
     this.rig.bodyPivot.rotation.z =
-      -snap.steerAngle * (0.15 + 0.16 * speedNorm) + wallLean + spinBank;
+      -snap.steerAngle * (0.15 + 0.16 * speedNorm) + wallLean + spinBank - swipe * 0.34;
 
     // Pitch body subtly during gallop, aerial dive tuck, headbutt charge, or FULL 360° mid-air flips & spins!
     const aerialDivePitch = !snap.grounded && snap.crouching ? -0.35 : 0;
@@ -124,14 +127,14 @@ export class QuadrupedIK {
     this.rig.bodyPivot.rotation.x =
       airPitch -
       snap.crouchAmount * 0.1 -
-      snap.headbuttAnim * 0.22 -
+      fwdRam * 0.22 -
       (snap.grounded ? snap.landFlipOffset : snap.flipAngle);
 
-    // Neck & Head lunge forward with horns lowered during a Headbutt Ram, tilt on Bleat, and subtly lead spins/flips!
-    this.rig.neckPivot.rotation.y = spinVelNorm * 0.06;
+    // Neck & Head lunge forward on Headbutt Ram, whip laterally on Side-Swipe, tilt on Bleat, and subtly lead spins/flips!
+    this.rig.neckPivot.rotation.y = spinVelNorm * 0.06 - swipe * 0.72;
     this.rig.neckPivot.rotation.x =
-      -snap.headbuttAnim * 0.52 + snap.bleatAnim * 0.28 - flipVelNorm * 0.05;
-    this.rig.neckPivot.position.z = -0.45 - snap.headbuttAnim * 0.16;
+      -fwdRam * 0.52 - swipeAbs * 0.14 + snap.bleatAnim * 0.28 - flipVelNorm * 0.05;
+    this.rig.neckPivot.position.z = -0.45 - fwdRam * 0.16 - swipeAbs * 0.08;
 
     // 3. Head & Horn Stabilization + Subtle Spin Lead / Landing Spotting
     const twoPi = Math.PI * 2;
@@ -142,20 +145,22 @@ export class QuadrupedIK {
       ? -Math.sin(spinRem) * 0.12
       : -THREE.MathUtils.clamp(snap.landSpinOffset, -0.6, 0.6) * 0.2;
 
-    const targetHeadYaw = THREE.MathUtils.clamp(
+    const baseHeadYaw = THREE.MathUtils.clamp(
       -snap.steerAngle * 0.42 + spinVelNorm * 0.14 + spotYaw,
       -0.45,
       0.45,
     );
+    const targetHeadYaw = THREE.MathUtils.clamp(baseHeadYaw - swipe * 0.35, -0.95, 0.95);
     const slopePitchComp = THREE.MathUtils.clamp((snap.slopeDeg / 90) * 0.45, -0.35, 0.45);
     const targetHeadPitch =
       -airPitch * 0.65 +
       slopePitchComp * 0.35 +
       Math.sin(snap.gaitPhase * Math.PI * 2 + 0.4) * 0.045 * speedNorm -
-      snap.headbuttAnim * 0.45 +
+      fwdRam * 0.45 -
+      swipeAbs * 0.18 +
       snap.bleatAnim * 0.38 -
       flipVelNorm * 0.11;
-    const targetHeadRoll = snap.steerAngle * 0.18;
+    const targetHeadRoll = snap.steerAngle * 0.18 + swipe * 0.48;
 
     const smooth = Math.min(1, dt * 16);
     this.rig.headPivot.rotation.y += (targetHeadYaw - this.rig.headPivot.rotation.y) * smooth;
@@ -261,6 +266,14 @@ export class QuadrupedIK {
 
       // Convert target into bodyPivot local space & solve 2-bone IK in sagittal (Y-Z) plane
       this._targetLocal.copy(this._targetWorld).applyMatrix4(this._invBodyMat);
+      if (swipeAbs > 0.05 && leg.isFront) {
+        if (leg.hipLocalOffset.x * swipe > 0) {
+          this._targetLocal.x += swipe * 0.18;
+          this._targetLocal.z -= swipeAbs * 0.12;
+        } else {
+          this._targetLocal.y += swipeAbs * 0.08;
+        }
+      }
       this.solveTwoBoneLeg(leg, this._targetLocal);
     }
   }

@@ -100,10 +100,14 @@ class ApexGoatGame {
   private latchedJumpPress = false;
   private latchedJumpRelease = false;
   private latchedHeadbutt = false;
+  private pinballDingChain = 0;
+  private pinballDingTimer = 0;
+  private lastCliffBleatTime = -1;
 
   // Reusable zero-GC scratch buffers for render/physics loops
   private readonly _emitPos = new THREE.Vector3();
   private readonly _emitVel = new THREE.Vector3();
+  private readonly _swipeRight = new THREE.Vector3();
   private _nearestOut?: NearestSampleResult;
   private readonly _subInput: InputState = {
     device: 'keyboard',
@@ -661,6 +665,9 @@ class ApexGoatGame {
     this.latchedJumpPress = false;
     this.latchedJumpRelease = false;
     this.latchedHeadbutt = false;
+    this.pinballDingChain = 0;
+    this.pinballDingTimer = 0;
+    this.lastCliffBleatTime = -1;
     this.controller.resetTo(this.course.startPosition, this.course.startForward);
     this.checkpoints.reset();
     if (this.started) {
@@ -680,11 +687,11 @@ class ApexGoatGame {
   }
 
   /** Registers a trick into the live Combo Chain, plays rising chime, and awards flow boost at ×3+! */
-  private scoreTrick(label: string, points: number): number {
+  private scoreTrick(label: string, points: number, allowFlowKick = true): number {
     const mult = this.combo.addTrick(label, points);
     this.audio.playComboStep(mult);
     // Flow reward: chaining ×3+ tricks gives a tiny forward adrenaline kick!
-    if (mult >= 3) {
+    if (allowFlowKick && mult >= 3) {
       this.controller.velocity.addScaledVector(this.controller.forward, 1.35);
     }
     return mult;
@@ -831,23 +838,35 @@ class ApexGoatGame {
           this.input.rumble(0.45, 0.7, 110);
           const mult = this.scoreTrick('APEX BLEAT', 180);
           const airTag = this.controller.airTime > 0.7 ? 'SKY GOAT!' : 'BAAA-NZA!';
-          this.hud.showBanner('APEX BLEAT!', `${airTag} · ×${mult} COMBO`, 950);
+          this.hud.pushTrickFeed({
+            key: 'apex-bleat',
+            title: 'APEX BLEAT!',
+            points: 180,
+            mult,
+            tone: 'trick',
+          });
+          this.hud.showBanner('APEX BLEAT!', `${airTag} · ×${mult} COMBO`, 1200);
         } else if (bleatType === 'herd-taunt') {
           this.audio.playApexBleat();
           this.input.rumble(0.35, 0.55, 95);
+          const tauntPts = 150 * Math.min(4, startled);
           const mult = this.scoreTrick(
             startled > 1 ? `HERD TAUNT ×${startled}` : 'HERD TAUNT',
-            150 * Math.min(4, startled),
+            tauntPts,
           );
           const chorusCount = Math.min(3, startled);
           for (let i = 0; i < chorusCount; i++) {
             this.audio.playBleat(1.18 + Math.random() * 0.25, 1.0, 0.085 + i * 0.075);
           }
-          this.hud.showBanner(
-            startled > 1 ? `HERD TAUNT ×${startled}!` : 'HERD TAUNT!',
-            `SCATTERED · ×${mult} COMBO`,
-            900,
-          );
+          const tauntTitle = startled > 1 ? `HERD TAUNT ×${startled}!` : 'HERD TAUNT!';
+          this.hud.pushTrickFeed({
+            key: 'herd-taunt',
+            title: tauntTitle,
+            points: tauntPts,
+            mult,
+            tone: 'trick',
+          });
+          this.hud.showBanner(tauntTitle, `SCATTERED · ×${mult} COMBO`, 1100);
         } else {
           this.audio.playBleat();
         }
@@ -875,10 +894,16 @@ class ApexGoatGame {
           this._subInput.headbuttJustPressed = steps === 0 ? this.latchedHeadbutt : false;
 
           this.controller.step(this.fixedDt, this._subInput, {
-            onHeadbuttStart: () => {
-              this.audio.playHeadbuttSwing();
-              this.goatCam.addShake(0.18);
-              this.input.rumble(0.18, 0.35, 65);
+            onHeadbuttStart: (side) => {
+              if (side !== 0) {
+                this.audio.playSideSwipeSwing();
+                this.goatCam.addShake(0.16);
+                this.input.rumble(0.15, 0.32, 55);
+              } else {
+                this.audio.playHeadbuttSwing();
+                this.goatCam.addShake(0.18);
+                this.input.rumble(0.18, 0.35, 65);
+              }
             },
             onTrickWhoosh: (ev) => {
               this.audio.playSpinWhoosh(ev.intensity, ev.axis === 'flip');
@@ -898,7 +923,13 @@ class ApexGoatGame {
                 this.goatCam.addShake(0.35);
                 this.input.rumble(0.5, 0.72, 100);
                 const mult = this.scoreTrick('WALL KICK', 220);
-                this.hud.showBanner('WALL KICK!', `×${mult} COMBO · +BOOST`, 650);
+                this.hud.pushTrickFeed({
+                  key: 'wall-kick',
+                  title: 'WALL KICK!',
+                  points: 220,
+                  mult,
+                  tone: 'trick',
+                });
               }
             },
             onLand: (ev) => {
@@ -932,19 +963,42 @@ class ApexGoatGame {
                 this.audio.playTrickStomp(ev.trickCount);
                 this.input.rumble(0.82, 0.78, 160);
                 const cleanLabel = ev.trickLabel.replace(/!$/, '');
-                let mult = this.scoreTrick(cleanLabel, 350 * ev.trickCount);
+                const stompPts = 350 * ev.trickCount;
+                let mult = this.scoreTrick(cleanLabel, stompPts);
+                this.hud.pushTrickFeed({
+                  key: 'air-trick',
+                  title: ev.trickLabel,
+                  points: stompPts,
+                  mult,
+                  tone: 'trick',
+                });
                 if (ev.pumped) {
-                  mult = this.scoreTrick('SLOPE PUMP', 200 + ev.pumpGainKmh * 3);
+                  const pumpPts = 200 + ev.pumpGainKmh * 3;
+                  mult = this.scoreTrick('SLOPE PUMP', pumpPts);
+                  this.hud.pushTrickFeed({
+                    key: 'slope-pump',
+                    title: 'SLOPE PUMP!',
+                    points: pumpPts,
+                    mult,
+                    tone: 'trick',
+                  });
                 }
                 const totalGain = ev.trickBoostKmh + ev.pumpGainKmh;
                 const sub = ev.pumped
                   ? `STOMP + PUMP (+${totalGain} KM/H) · ×${mult}`
                   : `CLEAN STOMP · +${ev.trickBoostKmh} KM/H · ×${mult}`;
-                this.hud.showBanner(ev.trickLabel, sub, 1100);
+                this.hud.showBanner(ev.trickLabel, sub, 1300);
               } else if (ev.pumped) {
                 this.input.rumble(0.75, 0.6, 145);
-                const mult = this.scoreTrick('SLOPE PUMP', 200 + ev.pumpGainKmh * 3);
-                this.hud.showBanner(`SLOPE PUMP +${ev.pumpGainKmh} KM/H`, `×${mult} COMBO`, 850);
+                const pumpPts = 200 + ev.pumpGainKmh * 3;
+                const mult = this.scoreTrick('SLOPE PUMP', pumpPts);
+                this.hud.pushTrickFeed({
+                  key: 'slope-pump',
+                  title: `SLOPE PUMP +${ev.pumpGainKmh} KM/H!`,
+                  points: pumpPts,
+                  mult,
+                  tone: 'trick',
+                });
               } else if (ev.impactSpeed > 6) {
                 const str = Math.min(0.62, ev.impactSpeed / 26);
                 this.input.rumble(str, str * 0.65, 85);
@@ -960,24 +1014,47 @@ class ApexGoatGame {
             },
           });
 
-          // Solid physical herd hitboxes + multi-goat Headbutt Ram knockouts!
+          // Solid physical herd hitboxes + multi-goat Headbutt Ram / Side-Swipe knockouts!
           if (!this.controller.bailedOut && !this.checkpoints.runFinished) {
             const herdHits = this.herd.resolvePlayerCollision(
               this.controller.position,
               this.controller.velocity,
               this.controller.forward,
               this.controller.isHeadbutting(),
+              this.controller.headbuttSide,
             );
             let ramCountThisTick = 0;
+            let sideSwipeHit = false;
             for (const herdHit of herdHits) {
               this.controller.applyHerdBump(herdHit.pushDir, herdHit.type === 'ram');
               if (herdHit.type === 'ram') {
                 ramCountThisTick++;
                 this.audio.playHeadbuttHit();
-                this.goatCam.addShake(0.6);
-                this.input.rumble(0.98, 0.88, 170);
-                this._emitVel.copy(this.controller.velocity).multiplyScalar(0.5);
-                this.particles.emitBurst(herdHit.position, this._emitVel, herdHit.surface, 16);
+                if (herdHit.headbuttSide !== 0) {
+                  sideSwipeHit = true;
+                  this.goatCam.addShake(0.65);
+                  this.input.rumble(0.95, 0.9, 165);
+                  this._swipeRight.set(-this.controller.forward.z, 0, this.controller.forward.x);
+                  if (this._swipeRight.lengthSq() < 1e-5) {
+                    this._swipeRight.set(1, 0, 0);
+                  } else {
+                    this._swipeRight.normalize();
+                  }
+                  this._emitVel.copy(this._swipeRight).multiplyScalar(herdHit.headbuttSide * 12);
+                  this.particles.emitBurst(herdHit.position, this._emitVel, herdHit.surface, 18);
+                  this.particles.emitBurst(
+                    herdHit.position,
+                    this._emitVel,
+                    herdHit.surface,
+                    4,
+                    0xf4efe4,
+                  );
+                } else {
+                  this.goatCam.addShake(0.6);
+                  this.input.rumble(0.98, 0.88, 170);
+                  this._emitVel.copy(this.controller.velocity).multiplyScalar(0.5);
+                  this.particles.emitBurst(herdHit.position, this._emitVel, herdHit.surface, 16);
+                }
               } else {
                 this.audio.playHoofClack(herdHit.surface, 0.7);
                 this.goatCam.addShake(0.22);
@@ -987,18 +1064,31 @@ class ApexGoatGame {
               }
             }
             if (ramCountThisTick > 1) {
-              const mult = this.scoreTrick(
-                `MULTI-RAM ×${ramCountThisTick}`,
-                250 * ramCountThisTick,
-              );
+              const multiPts = 250 * ramCountThisTick;
+              const mult = this.scoreTrick(`MULTI-RAM ×${ramCountThisTick}`, multiPts);
+              this.hud.pushTrickFeed({
+                key: 'multi-ram',
+                title: `MULTI-RAM ×${ramCountThisTick}!`,
+                points: multiPts,
+                mult,
+                tone: 'swipe',
+                durationMs: 2200,
+              });
               this.hud.showBanner(
                 `MULTI-RAM ×${ramCountThisTick}!`,
                 `×${mult} COMBO · +MASSIVE BOOST`,
-                950,
+                1300,
               );
             } else if (ramCountThisTick === 1) {
-              const mult = this.scoreTrick('HEADBUTT RAM', 250);
-              this.hud.showBanner('HEADBUTT RAM!', `×${mult} COMBO · +18 KM/H`, 850);
+              const mult = this.scoreTrick(sideSwipeHit ? 'SIDE-SWIPE' : 'HEADBUTT RAM', 250);
+              this.hud.pushTrickFeed({
+                key: sideSwipeHit ? 'side-swipe' : 'headbutt-ram',
+                title: sideSwipeHit ? 'SIDE-SWIPE!' : 'HEADBUTT RAM!',
+                points: 250,
+                mult,
+                tone: 'swipe',
+                durationMs: 2100,
+              });
             }
           }
 
@@ -1082,13 +1172,51 @@ class ApexGoatGame {
     });
 
     // Update ghost herd, hazards, then particles (so newly emitted hazard particles update same frame!)
-    this.herd.update(
+    if (this.pinballDingTimer > 0) {
+      this.pinballDingTimer = Math.max(0, this.pinballDingTimer - frameDt);
+      if (this.pinballDingTimer === 0) this.pinballDingChain = 0;
+    }
+    const puntEvents = this.herd.update(
       frameDt,
       this.checkpoints.runTime,
       this.started && this.checkpoints.runStarted,
       this.recorder.personalBest,
       this.particles,
     );
+    if (this.started && !this.checkpoints.runFinished && !this.controller.bailedOut) {
+      for (const ev of puntEvents) {
+        if (ev.type === 'cliff-punt') {
+          if (
+            this.lastCliffBleatTime < 0 ||
+            this.checkpoints.runTime - this.lastCliffBleatTime >= 0.35
+          ) {
+            this.lastCliffBleatTime = this.checkpoints.runTime;
+            this.audio.playCliffPuntBleat();
+          }
+          if (ev.position.distanceToSquared(this.snapshot.position) <= 45 * 45) {
+            this._emitVel.set(0, 4, 0);
+            this.particles.emitBurst(ev.position, this._emitVel, ev.surface, 10, 0xf4efe4);
+          }
+        } else {
+          this.pinballDingChain++;
+          this.pinballDingTimer = 2.2;
+          const mult = this.scoreTrick('PINBALL PUNT', 300, false);
+          this.audio.playPinballClack(this.pinballDingChain);
+          this.goatCam.addShake(0.32);
+          this.input.rumble(0.55, 0.72, 110);
+          this.hud.pushTrickFeed({
+            key: 'pinball-punt',
+            title: '⚡ PINBALL PUNT!',
+            points: 300,
+            mult,
+            tone: 'pinball',
+            durationMs: 2300,
+          });
+          this._emitVel.set(0, 4, 0);
+          this.particles.emitBurst(ev.position, this._emitVel, ev.surface, 10, 0xf4efe4);
+        }
+      }
+    }
     let hazardSpeedKmh = 0;
     if (this.started) {
       this.carveTrails.update(frameDt, this.snapshot);
@@ -1118,7 +1246,14 @@ class ApexGoatGame {
       } else if (hazardRes.slideDodged && !this.checkpoints.runFinished) {
         const mult = this.scoreTrick('SLIDE DODGE', 350);
         this.audio.playTrickStomp(2);
-        this.hud.showBanner('SLIDE DODGE!', `+350 STYLE · ×${mult} COMBO`, 1100);
+        this.hud.pushTrickFeed({
+          key: 'slide-dodge',
+          title: 'SLIDE DODGE!',
+          points: 350,
+          mult,
+          tone: 'trick',
+        });
+        this.hud.showBanner('SLIDE DODGE!', `+350 STYLE · ×${mult} COMBO`, 1300);
       }
       if (hazardRes.herdKnockedCount > 0) {
         this.audio.playBleat(1.24 + Math.random() * 0.22, 0.85);

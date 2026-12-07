@@ -42,10 +42,12 @@ function setupHudDom(): void {
     <button id="pause-cam-btn"></button>
     <button id="pause-audio-btn"></button>
     <button id="finish-retry-btn"></button>
+    <div id="bind-pad-ram"></div>
     <div id="combo-wrap"><div id="combo-pill"><span id="combo-mult"></span><span id="combo-pts"></span><span id="combo-total"></span><div id="combo-chain"></div><div id="combo-bar-fill"></div></div></div>
     <div id="center-banner"><div id="banner-title"></div><div id="banner-sub"></div></div>
     <div id="wipeout-toast"><div id="wipeout-title"></div><div id="wipeout-sub"></div><div id="wipeout-bar-fill"></div></div>
     <div id="micro-toast"></div>
+    <div id="trick-feed"></div>
   `;
 }
 
@@ -75,6 +77,7 @@ describe('Hud', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     document.body.innerHTML = '';
   });
@@ -93,12 +96,16 @@ describe('Hud', () => {
     hud.setInputDevice('gamepad', true, 'playstation');
     expect(document.getElementById('start-btn')!.textContent).toContain('×');
     expect(document.getElementById('controls-hint-body')!.textContent).toContain('↓');
+    expect(document.getElementById('bind-pad-ram')!.textContent).toBe('□ / STEER+□');
+    expect(document.getElementById('pause-tricks-list')!.textContent).toContain('PINBALL PUNT!');
 
     hud.setInputDevice('keyboard', false, 'xbox');
     expect(document.getElementById('start-btn')!.textContent).toContain('Space');
+    expect(document.getElementById('controls-hint-body')!.textContent).toContain('A/D+F');
 
     hud.setInputDevice('touch', false, 'xbox');
     expect(document.getElementById('start-btn')!.textContent).toBe('Drop In');
+    expect(document.getElementById('controls-hint-body')!.textContent).toContain('Stick+RAM');
   });
 
   it('updates speedometer, clue priorities, wipeout toast, hazard status, and combo with compositor scaleX', () => {
@@ -148,10 +155,91 @@ describe('Hud', () => {
     };
     hud.updateCombo(combo);
     expect(document.getElementById('combo-wrap')!.classList.contains('visible')).toBe(true);
+    expect(document.getElementById('combo-pill')!.classList.contains('pop')).toBe(true);
     expect(document.getElementById('combo-mult')!.textContent).toBe('×2');
     expect(document.getElementById('combo-bar-fill')!.style.transform).toBe('scaleX(0.75)');
 
     hud.updateCombo({ ...combo, multiplier: 0, lastEvent: 'bust', eventAge: 0.2 });
     expect(document.getElementById('combo-mult')!.textContent).toBe('BUSTED');
+  });
+
+  it('stacks distinct trick feed items, escalates repeated keys, caps at 4, and expires or clears cleanly', () => {
+    vi.useFakeTimers();
+    const hud = new Hud();
+    const feed = document.getElementById('trick-feed')!;
+
+    hud.pushTrickFeed({
+      key: 'side-swipe',
+      title: 'SIDE-SWIPE!',
+      points: 250,
+      mult: 1,
+      tone: 'swipe',
+      durationMs: 2000,
+    });
+    hud.pushTrickFeed({
+      key: 'pinball-punt',
+      title: '⚡ PINBALL PUNT!',
+      points: 300,
+      mult: 2,
+      tone: 'pinball',
+      durationMs: 2000,
+    });
+    expect(feed.children).toHaveLength(2);
+
+    // Repeat pinball-punt escalates in place (×2, +600) instead of adding a duplicate row
+    hud.pushTrickFeed({
+      key: 'pinball-punt',
+      title: '⚡ PINBALL PUNT!',
+      points: 300,
+      mult: 3,
+      tone: 'pinball',
+      durationMs: 2000,
+    });
+    expect(feed.children).toHaveLength(2);
+    const pinballEl = feed.children[1] as HTMLElement;
+    expect(pinballEl.classList.contains('tone-pinball')).toBe(true);
+    expect(pinballEl.textContent).toContain('⚡ PINBALL PUNT ×2!');
+    expect(pinballEl.textContent).toContain('+600 · ×3');
+
+    // Exceeding 4 distinct keys evicts oldest
+    hud.pushTrickFeed({
+      key: 'cliff-punt',
+      title: '⛰💨 CLIFF PUNT!',
+      points: 350,
+      mult: 4,
+      tone: 'cliff',
+    });
+    hud.pushTrickFeed({
+      key: 'wall-kick',
+      title: 'WALL KICK!',
+      points: 220,
+      mult: 5,
+      tone: 'trick',
+    });
+    hud.pushTrickFeed({
+      key: 'slope-pump',
+      title: 'SLOPE PUMP!',
+      points: 280,
+      mult: 6,
+      tone: 'trick',
+    });
+    expect(feed.children).toHaveLength(4);
+    expect(feed.textContent).not.toContain('SIDE-SWIPE');
+
+    // Auto-fades and removes after duration
+    vi.advanceTimersByTime(2200);
+    expect(feed.children).toHaveLength(0);
+
+    // clearSplitDelta() also clears active feed items immediately
+    hud.pushTrickFeed({
+      key: 'cliff-punt',
+      title: '⛰💨 CLIFF PUNT!',
+      points: 350,
+      mult: 2,
+      tone: 'cliff',
+    });
+    expect(feed.children).toHaveLength(1);
+    hud.clearSplitDelta();
+    expect(feed.children).toHaveLength(0);
   });
 });

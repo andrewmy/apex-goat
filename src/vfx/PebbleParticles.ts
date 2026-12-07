@@ -77,9 +77,10 @@ export class PebbleParticles {
     velocityBias: THREE.Vector3,
     surface: SurfaceType,
     count: number,
+    colorOverrideHex?: number,
   ): void {
     const cfg = getSurfaceConfig(surface);
-    this.baseColor.setHex(cfg.particleColor);
+    this.baseColor.setHex(colorOverrideHex ?? cfg.particleColor);
 
     for (let i = 0; i < count; i++) {
       const idx = this.cursor;

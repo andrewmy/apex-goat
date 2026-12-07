@@ -303,9 +303,10 @@ export class GoatCamera {
       this.computeRightFromDir(this._velDir);
       const wallRoll = snap.wallRunning ? -snap.wallSide * 0.18 : 0;
       const steerRoll = -snap.steerAngle * (0.06 + 0.06 * speedNorm);
+      const swipeRoll = -snap.headbuttSideAnim * 0.11;
       this._desiredUp
         .copy(WORLD_UP)
-        .addScaledVector(this._right, wallRoll + steerRoll)
+        .addScaledVector(this._right, wallRoll + steerRoll + swipeRoll)
         .lerp(snap.up, 0.1)
         .normalize();
 
@@ -346,9 +347,10 @@ export class GoatCamera {
 
     this.computeRightFromDir(this._velDir);
     const wallRoll = snap.wallRunning ? -snap.wallSide * 0.25 : 0;
+    const swipeRoll = -snap.headbuttSideAnim * 0.14;
     this._desiredUp
       .copy(WORLD_UP)
-      .addScaledVector(this._right, wallRoll)
+      .addScaledVector(this._right, wallRoll + swipeRoll)
       .lerp(snap.up, 0.22)
       .normalize();
 

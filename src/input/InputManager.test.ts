@@ -12,7 +12,7 @@ function makeMockGamepad(options?: {
   playEffect?: ReturnType<typeof vi.fn>;
   legacyPulse?: ReturnType<typeof vi.fn>;
 }): Gamepad {
-  const buttons: GamepadButton[] = Array.from({ length: 16 }, (_, idx) => {
+  const buttons: GamepadButton[] = Array.from({ length: 18 }, (_, idx) => {
     const value = options?.buttonValues?.[idx] ?? (options?.pressedButtons?.includes(idx) ? 1 : 0);
     return {
       pressed: value > 0,
@@ -236,5 +236,76 @@ describe('InputManager', () => {
     const polled = manager.poll();
     expect(polled.gamepadLayout).toBe('playstation');
     expect(polled.jumpJustPressed).toBe(true);
+  });
+
+  it('guards L3 screenshot against accidental stick/trigger/ram presses and supports Touchpad click', () => {
+    const getGamepads = vi.fn<() => (Gamepad | null)[]>();
+    vi.stubGlobal('navigator', { maxTouchPoints: 0, getGamepads });
+
+    // L3 clicked while steering left -> suppressed
+    getGamepads.mockReturnValue([
+      makeMockGamepad({
+        id: 'DualSense Wireless Controller',
+        axes: [-0.8, 0, 0, 0],
+        pressedButtons: [10],
+      }),
+    ]);
+    expect(manager.poll().screenshotJustPressed).toBe(false);
+
+    // Centering stick while L3 is still held must NOT trigger a delayed screenshot
+    getGamepads.mockReturnValue([
+      makeMockGamepad({
+        id: 'DualSense Wireless Controller',
+        axes: [0, 0, 0, 0],
+        pressedButtons: [10],
+      }),
+    ]);
+    expect(manager.poll().screenshotJustPressed).toBe(false);
+
+    // Release L3, then click L3 while pressing Ram (buttons[2]) or L2 (buttonValues[6]) -> suppressed
+    getGamepads.mockReturnValue([makeMockGamepad({ id: 'DualSense Wireless Controller' })]);
+    manager.poll();
+    getGamepads.mockReturnValue([
+      makeMockGamepad({
+        id: 'DualSense Wireless Controller',
+        pressedButtons: [2, 10],
+      }),
+    ]);
+    expect(manager.poll().screenshotJustPressed).toBe(false);
+
+    getGamepads.mockReturnValue([makeMockGamepad({ id: 'DualSense Wireless Controller' })]);
+    manager.poll();
+    getGamepads.mockReturnValue([
+      makeMockGamepad({
+        id: 'DualSense Wireless Controller',
+        pressedButtons: [10],
+        buttonValues: { 6: 0.6 },
+      }),
+    ]);
+    expect(manager.poll().screenshotJustPressed).toBe(false);
+
+    // Clean neutral-stick L3 click -> triggers screenshot once
+    getGamepads.mockReturnValue([makeMockGamepad({ id: 'DualSense Wireless Controller' })]);
+    manager.poll();
+    getGamepads.mockReturnValue([
+      makeMockGamepad({
+        id: 'DualSense Wireless Controller',
+        pressedButtons: [10],
+      }),
+    ]);
+    expect(manager.poll().screenshotJustPressed).toBe(true);
+    expect(manager.poll().screenshotJustPressed).toBe(false);
+
+    // DualSense Touchpad click (buttons[17]) triggers even while carving
+    getGamepads.mockReturnValue([makeMockGamepad({ id: 'DualSense Wireless Controller' })]);
+    manager.poll();
+    getGamepads.mockReturnValue([
+      makeMockGamepad({
+        id: 'DualSense Wireless Controller',
+        axes: [-0.9, 0, 0, 0],
+        pressedButtons: [17],
+      }),
+    ]);
+    expect(manager.poll().screenshotJustPressed).toBe(true);
   });
 });

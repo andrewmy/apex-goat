@@ -7,6 +7,19 @@ import { HazardFlavor } from '../world/AlpineHazard';
 import { MEDAL_TARGETS, SplitEvent } from '../world/Checkpoints';
 import { ScenePreset } from '../world/WeatherPresets';
 
+export type TrickFeedTone = 'cliff' | 'pinball' | 'swipe' | 'trick';
+
+interface TrickFeedEntry {
+  el: HTMLDivElement;
+  labelEl: HTMLSpanElement;
+  metaEl: HTMLSpanElement;
+  baseTitle: string;
+  count: number;
+  totalPoints: number;
+  fadeTimer: number;
+  removeTimer: number;
+}
+
 interface PadGlyphs {
   label: string;
   accel: string;
@@ -139,6 +152,9 @@ export class Hud {
   private readonly microToastEl = document.getElementById('micro-toast')!;
   private microToastTimeout: number | null = null;
 
+  private readonly trickFeedEl = document.getElementById('trick-feed');
+  private readonly trickFeedEntries = new Map<string, TrickFeedEntry>();
+
   private audioMuted = false;
   private controlsHelpVisible = false;
   private currentScenePreset: ScenePreset | null = null;
@@ -165,6 +181,7 @@ export class Hud {
   private lastComboVisible = false;
   private lastComboStateKey = '';
   private lastComboBarTransform = '';
+  private lastComboMult = 0;
   private currentCamMode: CameraMode = 'chase';
   private lastFpsDisplay = 0;
   private activeDevice: InputDevice | null = null;
@@ -451,6 +468,92 @@ export class Hud {
     this.deltaEl.textContent = '';
     this.bannerEl.classList.remove('visible');
     this.hideWipeout();
+    this.clearTrickFeed();
+  }
+
+  public clearTrickFeed(): void {
+    for (const entry of this.trickFeedEntries.values()) {
+      window.clearTimeout(entry.fadeTimer);
+      window.clearTimeout(entry.removeTimer);
+      entry.el.remove();
+    }
+    this.trickFeedEntries.clear();
+  }
+
+  public pushTrickFeed(opts: {
+    key: string;
+    title: string;
+    points: number;
+    mult: number;
+    tone: TrickFeedTone;
+    durationMs?: number;
+  }): void {
+    if (!this.trickFeedEl) return;
+    const durationMs = opts.durationMs ?? 2100;
+    const fadeDelay = Math.max(0, durationMs - 240);
+
+    const scheduleRemoval = (entry: TrickFeedEntry, key: string) => {
+      entry.fadeTimer = window.setTimeout(() => {
+        entry.el.classList.add('fading');
+      }, fadeDelay);
+      entry.removeTimer = window.setTimeout(() => {
+        entry.el.remove();
+        this.trickFeedEntries.delete(key);
+      }, durationMs);
+    };
+
+    const existing = this.trickFeedEntries.get(opts.key);
+    if (existing) {
+      window.clearTimeout(existing.fadeTimer);
+      window.clearTimeout(existing.removeTimer);
+      existing.count += 1;
+      existing.totalPoints += opts.points;
+      existing.labelEl.textContent = `${existing.baseTitle} ×${existing.count}!`;
+      existing.metaEl.textContent = `+${existing.totalPoints.toLocaleString()} · ×${opts.mult}`;
+      existing.el.classList.remove('fading', 'pop');
+      existing.el.getBoundingClientRect();
+      existing.el.classList.add('pop');
+      scheduleRemoval(existing, opts.key);
+      return;
+    }
+
+    const el = document.createElement('div');
+    el.className = `trick-feed-item tone-${opts.tone} pop`;
+    const labelEl = document.createElement('span');
+    labelEl.className = 'trick-feed-label';
+    labelEl.textContent = opts.title;
+    const metaEl = document.createElement('span');
+    metaEl.className = 'trick-feed-meta';
+    metaEl.textContent = `+${opts.points.toLocaleString()} · ×${opts.mult}`;
+    el.appendChild(labelEl);
+    el.appendChild(metaEl);
+
+    const entry: TrickFeedEntry = {
+      el,
+      labelEl,
+      metaEl,
+      baseTitle: opts.title.replace(/!+$/, ''),
+      count: 1,
+      totalPoints: opts.points,
+      fadeTimer: 0,
+      removeTimer: 0,
+    };
+    this.trickFeedEntries.set(opts.key, entry);
+    this.trickFeedEl.appendChild(el);
+
+    while (this.trickFeedEntries.size > 4) {
+      const oldestKey = this.trickFeedEntries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.trickFeedEntries.get(oldestKey);
+      if (oldest) {
+        window.clearTimeout(oldest.fadeTimer);
+        window.clearTimeout(oldest.removeTimer);
+        oldest.el.remove();
+      }
+      this.trickFeedEntries.delete(oldestKey);
+    }
+
+    scheduleRemoval(entry, opts.key);
   }
 
   public setInputDevice(
@@ -475,7 +578,7 @@ export class Hud {
       if (this.bindPadDriveEl) this.bindPadDriveEl.textContent = `${g.accel} / ${g.brake}`;
       if (this.bindPadJumpEl) this.bindPadJumpEl.textContent = g.jump;
       if (this.bindPadPumpEl) this.bindPadPumpEl.textContent = `${g.pump} / ${g.back}`;
-      if (this.bindPadRamEl) this.bindPadRamEl.textContent = g.ram;
+      if (this.bindPadRamEl) this.bindPadRamEl.textContent = `${g.ram} / STEER+${g.ram}`;
       if (this.bindPadResetEl) this.bindPadResetEl.textContent = `${g.restart} / ${g.cp}`;
       if (this.bindPadMiscEl) this.bindPadMiscEl.textContent = `${g.cam} / ↑ / ${g.pause}`;
     }
@@ -487,19 +590,19 @@ export class Hud {
       this.controlsHintBodyEl.innerHTML = `
         <div><strong>Stick</strong> Carve &amp; Brake · <strong>↑/↓ Air</strong> Flips</div>
         <div><strong>PUMP</strong> Slope-Pump / Dive · <strong>Slide ↔</strong> 360 Spins</div>
-        <div><strong>LEAP</strong> Jump / Wall-Kick · <strong>RAM</strong> Charge · <strong>BLEAT</strong> Taunt</div>
+        <div><strong>LEAP</strong> Jump / Wall-Kick · <strong>Stick+RAM</strong> Side-Swipe · <strong>BLEAT</strong> Taunt</div>
       `;
       if (this.startTipsEl) {
         this.startTipsEl.innerHTML = `
           <div><strong>Floating Stick:</strong> Drag left/right to carve; drag up/down mid-air for <strong>Flips</strong>.</div>
           <div><strong>Slope-Pump &amp; Spins:</strong> Hold <strong>PUMP</strong> on steep drops; slide left/right on <strong>PUMP</strong> mid-air to spin.</div>
-          <div><strong>Leap, Ram &amp; Bleat:</strong> Tap <strong>LEAP</strong> to Wall-Kick, <strong>RAM</strong> herd goats (+18 km/h), and <strong>BLEAT</strong> mid-air.</div>
+          <div><strong>Leap, Ram &amp; Bleat:</strong> Tap <strong>LEAP</strong> to Wall-Kick, <strong>Stick+RAM</strong> to Side-Swipe herd goats off cliffs, and <strong>BLEAT</strong> mid-air.</div>
         `;
       }
       if (this.pauseTricksEl) {
         this.pauseTricksEl.innerHTML = `
           <div><strong>Flips &amp; 360° Spins:</strong> Drag the <strong>Left Stick</strong> up/down mid-air to Flip, or slide left/right on <strong>PUMP/DIVE</strong> for 360&deg; Spins—stomp upright for a boost!</div>
-          <div><strong>Headbutt Ram:</strong> Tap <strong>RAM</strong> to blast rival herd goats off the cliff for a +18 km/h boost!</div>
+          <div><strong>Headbutt Ram &amp; Side-Swipe:</strong> Tap <strong>RAM</strong> (or steer <strong>Stick+RAM</strong>) to bowl rival herd goats sideways into packmates for a <strong>PINBALL PUNT!</strong> (+18 km/h boost)!</div>
           <div><strong>Apex Bleat Taunt:</strong> Tap <strong>BLEAT</strong> mid-air for an echoing canyon boost, or near herd goats to scatter them!</div>
           <div><strong>Slope-Pump &amp; Wall-Kick:</strong> Hold <strong>PUMP</strong> on steep downhills (&ge;15&deg;) to pump; tap <strong>LEAP</strong> off steep cliffs (&ge;40&deg;) to Wall-Kick.</div>
         `;
@@ -512,20 +615,20 @@ export class Hud {
     } else if (device === 'gamepad') {
       this.controlsHintBodyEl.innerHTML = `
         <div><kbd>${g.accel}</kbd>/<kbd>${g.brake}</kbd> Sprint &amp; Brake · <kbd>L-STICK</kbd> Carve · <kbd>${g.jump}</kbd> Leap</div>
-        <div><kbd>${g.pump}</kbd>/<kbd>${g.back}</kbd> Pump / Dive · <kbd>${g.ram}</kbd> Ram · <kbd>↑</kbd> Bleat · <kbd>↓</kbd> Slide · <kbd>L3</kbd> Snap</div>
+        <div><kbd>${g.pump}</kbd>/<kbd>${g.back}</kbd> Pump / Dive · <kbd>STEER+${g.ram}</kbd> Swipe · <kbd>↑</kbd> Bleat · <kbd>↓</kbd> Slide · <kbd>L3</kbd> Snap</div>
         <div><kbd>${g.restart}</kbd> Restart · <kbd>${g.cp}</kbd> CP · <kbd>${g.cam}</kbd> Cam · <kbd>${g.pause}</kbd> Pause</div>
       `;
       if (this.startTipsEl) {
         this.startTipsEl.innerHTML = `
           <div><strong>Slope-Pump (${g.pump} / ${g.back}):</strong> Fast-dive onto steep backsides to convert drop into a massive speed surge.</div>
-          <div><strong>Ram (${g.ram}) &amp; Wall-Kick (${g.jump}):</strong> Blast herd goats (+18 km/h) or kick off steep cliffs.</div>
+          <div><strong>Ram / Side-Swipe (L-STICK + ${g.ram}) &amp; Wall-Kick (${g.jump}):</strong> Punt herd goats off cliffs (+18 km/h) or kick off steep walls.</div>
           <div><strong>Quick Controls:</strong> <strong>L3</strong> Screenshot · <strong>${g.cam}</strong> Cam · <strong>${g.restart}</strong> Restart · <strong>${g.cp}</strong> Checkpoint · <strong>${g.pause}</strong> Pause.</div>
         `;
       }
       if (this.pauseTricksEl) {
         this.pauseTricksEl.innerHTML = `
           <div><strong>Flips &amp; Spins:</strong> Tilt <strong>L-STICK &uarr;/&darr;</strong> to Flip &amp; <strong>R-STICK</strong> for 360 Spins/Flips while steering freely with L-STICK &larr;/&rarr;—stomp upright for a speed burst!</div>
-          <div><strong>Headbutt Ram:</strong> Tap <strong>${g.ram}</strong> to blast rival herd goats off the cliff for a +18 km/h boost!</div>
+          <div><strong>Headbutt Ram &amp; Side-Swipe:</strong> Tap <strong>${g.ram}</strong> (or steer <strong>L-STICK + ${g.ram}</strong>) to bowl rival herd goats sideways into packmates for a <strong>PINBALL PUNT!</strong> (+18 km/h boost)!</div>
           <div><strong>Apex Bleat Taunt:</strong> Tap <strong>&uarr; / R3</strong> mid-air for an echoing canyon boost, or near herd goats to scatter them!</div>
           <div><strong>Slope-Pump &amp; Wall-Kick:</strong> Hold <strong>${g.pump} / ${g.back}</strong> on steep downhills (&ge;15&deg;) to pump; tap <strong>${g.jump}</strong> off steep cliffs (&ge;40&deg;) to Wall-Kick.</div>
         `;
@@ -540,20 +643,20 @@ export class Hud {
     } else {
       this.controlsHintBodyEl.innerHTML = `
         <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Sprint &amp; Carve · <kbd>SPACE</kbd> Leap</div>
-        <div><kbd>SHIFT</kbd> Pump / Dive · <kbd>F</kbd> Ram · <kbd>B</kbd> Bleat · <kbd>G</kbd> Rockslide</div>
+        <div><kbd>SHIFT</kbd> Pump / Dive · <kbd>A/D+F</kbd> Side-Swipe · <kbd>B</kbd> Bleat · <kbd>G</kbd> Rockslide</div>
         <div><kbd>Q</kbd> Snap · <kbd>R</kbd> Restart · <kbd>BKSP</kbd> CP · <kbd>C</kbd> Cam · <kbd>T</kbd> Scene · <kbd>M</kbd> Map · <kbd>U</kbd> Audio</div>
       `;
       if (this.startTipsEl) {
         this.startTipsEl.innerHTML = `
           <div><strong>Slope-Pump (SHIFT):</strong> Dive onto steep backsides to convert drop into a massive speed surge.</div>
-          <div><strong>Ram (F) &amp; Wall-Kick (SPACE):</strong> Blast herd goats (+18 km/h) or kick off steep walls.</div>
+          <div><strong>Ram / Side-Swipe (A/D+F) &amp; Wall-Kick (SPACE):</strong> Punt herd goats off cliffs (+18 km/h) or kick off steep walls.</div>
           <div><strong>Quick Keys:</strong> <strong>Q</strong> Screenshot · <strong>T</strong> Scene · <strong>M</strong> Map · <strong>G</strong> Rockslide · <strong>C</strong> Cam · <strong>U</strong> Audio.</div>
         `;
       }
       if (this.pauseTricksEl) {
         this.pauseTricksEl.innerHTML = `
           <div><strong>Flips &amp; Spins:</strong> Use <strong>Arrow Keys</strong> (or <strong>S</strong> to Backflip) mid-air while steering freely with <strong>A/D</strong>—stomp upright for a speed burst!</div>
-          <div><strong>Headbutt Ram:</strong> Tap <strong>F</strong> to blast rival herd goats off the cliff for a +18 km/h boost!</div>
+          <div><strong>Headbutt Ram &amp; Side-Swipe:</strong> Tap <strong>F</strong> (or hold <strong>A/D + F</strong>) to bowl rival herd goats sideways into packmates for a <strong>PINBALL PUNT!</strong> (+18 km/h boost)!</div>
           <div><strong>Apex Bleat Taunt:</strong> Tap <strong>B</strong> mid-air for an echoing canyon boost, or near herd goats to scatter them!</div>
           <div><strong>Slope-Pump &amp; Wall-Kick:</strong> Hold <strong>SHIFT</strong> on steep downhills (&ge;15&deg;) to pump; tap <strong>SPACE</strong> off steep cliffs (&ge;40&deg;) to Wall-Kick.</div>
         `;
@@ -750,6 +853,13 @@ export class Hud {
     const stateKey = `${mode}|${combo.multiplier}|${combo.activePoints}|${combo.totalScore}|${combo.bestStyle}|${combo.lastBankedAmount}|${combo.recentTricks.length}`;
     if (stateKey === this.lastComboStateKey) return;
     this.lastComboStateKey = stateKey;
+
+    if (combo.multiplier > this.lastComboMult) {
+      this.comboPillEl.classList.remove('pop');
+      this.comboPillEl.getBoundingClientRect();
+      this.comboPillEl.classList.add('pop');
+    }
+    this.lastComboMult = combo.multiplier;
 
     this.comboPillEl.classList.toggle('banked', showBankFlash && !isActive);
     this.comboPillEl.classList.toggle('busted', showBustFlash && !isActive);

@@ -117,6 +117,10 @@ describe('GoatAudio', () => {
     audio.playHoofClack(SurfaceType.Granite, 0.8);
     audio.playJump(0.5);
     audio.playApexBleat();
+    audio.playSideSwipeSwing();
+    audio.playCliffPuntBleat();
+    audio.playPinballClack(1);
+    audio.playPinballClack(4);
     audio.playSpinWhoosh(0.8, false);
     audio.playSpinWhoosh(0.7, true);
     expect(counts.osc).toBe(0);
@@ -140,7 +144,13 @@ describe('GoatAudio', () => {
     audio.playBleat();
     audio.playApexBleat();
     audio.playHeadbuttSwing();
+    audio.playSideSwipeSwing();
     audio.playHeadbuttHit();
+    audio.playCliffPuntBleat();
+    const oscBeforePinball = counts.osc;
+    audio.playPinballClack(1);
+    audio.playPinballClack(4);
+    expect(counts.osc).toBe(oscBeforePinball + 6); // 3 tones per pinball clack + rising ding
     audio.playHazardRoar(4, true);
     audio.playShutter();
     expect(counts.osc).toBeGreaterThan(0);

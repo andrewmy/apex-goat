@@ -602,4 +602,63 @@ describe('GoatController', () => {
     expect(snapMid.flipAngle).toBeGreaterThan(0.6);
     expect(snapMid.flipAngle).toBeLessThan(snapEnd.flipAngle);
   });
+
+  it('latches directional side-swipes past steer threshold, applies lateral impulses, and clears on resetTo', () => {
+    const ctrl = new GoatController(makeSyntheticCourse());
+    stepN(ctrl, 30, makeInput());
+    expect(ctrl.grounded).toBe(true);
+
+    // Sub-threshold steer (|0.2| <= 0.35) triggers classic forward ram (side = 0)
+    const sides: Array<-1 | 0 | 1> = [];
+    ctrl.step(FIXED_DT, makeInput({ steer: 0.2, headbuttJustPressed: true }), {
+      onHeadbuttStart: (side) => sides.push(side),
+    });
+    expect(sides).toEqual([0]);
+    expect(ctrl.headbuttSide).toBe(0);
+    expect(ctrl.headbuttTimer).toBeCloseTo(0.28, 3);
+    expect(ctrl.headbuttCooldown).toBeCloseTo(0.55, 3);
+
+    // Expire forward ram cooldown and trigger left lateral swipe (steer = -0.8)
+    stepN(ctrl, 70, makeInput());
+    expect(ctrl.headbuttCooldown).toBe(0);
+    expect(ctrl.headbuttSide).toBe(0);
+
+    const vxBeforeLeft = ctrl.velocity.x;
+    const vzBeforeLeft = ctrl.velocity.z;
+    ctrl.step(FIXED_DT, makeInput({ steer: -0.8, headbuttJustPressed: true }), {
+      onHeadbuttStart: (side) => sides.push(side),
+    });
+    expect(sides).toEqual([0, -1]);
+    expect(ctrl.headbuttSide).toBe(-1);
+    expect(ctrl.headbuttTimer).toBeCloseTo(0.26, 3);
+    expect(ctrl.headbuttCooldown).toBeCloseTo(0.48, 3);
+    // Forward is -Z, so right is +X; left swipe pushes along -X and forward along -Z
+    expect(ctrl.velocity.x).toBeLessThan(vxBeforeLeft - 3.0);
+    expect(ctrl.velocity.z).toBeLessThan(vzBeforeLeft - 1.5);
+
+    // Releasing steer immediately must NOT cancel the latched swipe mid-swing
+    stepN(ctrl, 6, makeInput({ steer: 0 }));
+    expect(ctrl.headbuttSide).toBe(-1);
+    const snap = createEmptySnapshot();
+    ctrl.getInterpolatedSnapshot(1, snap);
+    expect(snap.headbuttSide).toBe(-1);
+    expect(snap.headbuttSideAnim).toBeLessThan(-0.3);
+
+    // Shorter 0.48s side-swipe cooldown allows right swipe while airborne
+    stepN(ctrl, 58, makeInput());
+    ctrl.grounded = false;
+    ctrl.position.y = 20;
+    const vxBeforeAirRight = ctrl.velocity.x;
+    ctrl.step(FIXED_DT, makeInput({ steer: 0.7, headbuttJustPressed: true }), {
+      onHeadbuttStart: (side) => sides.push(side),
+    });
+    expect(sides).toEqual([0, -1, 1]);
+    expect(ctrl.headbuttSide).toBe(1);
+    expect(ctrl.velocity.x).toBeGreaterThan(vxBeforeAirRight + 2.0);
+
+    // resetTo clears headbuttSide and headbuttSideAnim
+    ctrl.resetTo(new THREE.Vector3(0, 2, 0), new THREE.Vector3(0, 0, -1));
+    expect(ctrl.headbuttSide).toBe(0);
+    expect(ctrl.headbuttSideAnim).toBe(0);
+  });
 });

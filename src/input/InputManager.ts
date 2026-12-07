@@ -289,7 +289,11 @@ export class InputManager {
       const gpPause = pad.buttons[9]?.pressed ?? false;
       const gpBleat = (pad.buttons[12]?.pressed || pad.buttons[11]?.pressed) ?? false;
       const gpHazard = pad.buttons[13]?.pressed ?? false;
-      const gpScreenshot = pad.buttons[10]?.pressed ?? false;
+      const rawL3 = pad.buttons[10]?.pressed ?? false;
+      const rawTouchpad = pad.buttons[17]?.pressed ?? false;
+      const rawGpScreenshot = rawL3 || rawTouchpad;
+      const l3Safe =
+        Math.abs(rawStickX) <= 0.28 && Math.abs(rawStickY) <= 0.28 && !gpHeadbutt && lt <= 0.15;
 
       if (
         Math.abs(stickX) > 0.15 ||
@@ -307,7 +311,7 @@ export class InputManager {
         gpCam ||
         gpPause ||
         gpHazard ||
-        gpScreenshot
+        rawGpScreenshot
       ) {
         this.activeDevice = 'gamepad';
       }
@@ -332,7 +336,9 @@ export class InputManager {
       if (gpPause && !this.prevGp.pause) pauseJustPressed = true;
       if (gpBack && !this.prevGp.back) backJustPressed = true;
       if (gpHazard && !this.prevGp.hazard) hazardTriggerJustPressed = true;
-      if (gpScreenshot && !this.prevGp.screenshot) screenshotJustPressed = true;
+      if (rawGpScreenshot && !this.prevGp.screenshot && (rawTouchpad || l3Safe)) {
+        screenshotJustPressed = true;
+      }
 
       this.prevGp.jump = gpJump;
       this.prevGp.headbutt = gpHeadbutt;
@@ -343,7 +349,7 @@ export class InputManager {
       this.prevGp.pause = gpPause;
       this.prevGp.back = gpBack;
       this.prevGp.hazard = gpHazard;
-      this.prevGp.screenshot = gpScreenshot;
+      this.prevGp.screenshot = rawGpScreenshot;
     } else {
       this.resetGamepadEdges();
     }

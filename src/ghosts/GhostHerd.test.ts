@@ -12,13 +12,24 @@ function makeStubParticles(): PebbleParticles {
 }
 
 describe('GhostHerd', () => {
-  it('spawns 28 herd goats on desktop and 12 on mobile', () => {
+  it('spawns 64 herd goats on desktop and 24 on mobile with mixed fast/slow pace tiers', () => {
     const course = new AlpineCourse(new THREE.Scene());
     const desktopHerd = new GhostHerd(new THREE.Scene(), course, { isMobile: false });
     const mobileHerd = new GhostHerd(new THREE.Scene(), course, { isMobile: true });
 
-    expect(desktopHerd.getHerdProgress()).toHaveLength(28);
-    expect(mobileHerd.getHerdProgress()).toHaveLength(12);
+    expect(desktopHerd.getHerdProgress()).toHaveLength(64);
+    expect(mobileHerd.getHerdProgress()).toHaveLength(24);
+
+    const speeds = (desktopHerd as unknown as { herd: Array<{ baseSpeedT: number }> }).herd.map(
+      (m) => m.baseSpeedT,
+    );
+    const minSpeed = Math.min(...speeds);
+    const maxSpeed = Math.max(...speeds);
+    expect(minSpeed).toBeLessThan(maxSpeed * 0.55);
+
+    // Within Pack A (first 4 goats) speeds stay tightly matched so packs stay cohesive
+    const packASpeeds = speeds.slice(0, 4);
+    expect(Math.max(...packASpeeds) / Math.min(...packASpeeds)).toBeLessThan(1.15);
   });
 
   it('interpolates Personal Best ghost via binary search and hides outside valid time range', () => {
@@ -266,5 +277,83 @@ describe('GhostHerd', () => {
     const pbPos = herd.getPbGhostPosition()!;
     expect(pbPos.y).toBeCloseTo(10, 3);
     expect(pbPos.z).toBeCloseTo(-0.84, 3);
+  });
+
+  it('hits goats laterally with directional side-swipes, awards cliff-punt once, and chains pinball-punts', () => {
+    const course = new AlpineCourse(new THREE.Scene());
+    const herd = new GhostHerd(new THREE.Scene(), course, { isMobile: true });
+    const particles = makeStubParticles();
+
+    herd.update(1 / 60, 0, true, null, particles);
+    const mates = (
+      herd as unknown as {
+        herd: Array<{
+          smoothedPos: THREE.Vector3;
+          knocked: boolean;
+          knockTimer: number;
+          knockVel: THREE.Vector3;
+          puntedByPlayer: boolean;
+          cliffPuntAwarded: boolean;
+        }>;
+      }
+    ).herd;
+
+    // 1. Place goat 0 slightly ahead & to the player's left (-right), and goat 1 3.1m out to the strike side (outside tightened 1.85m radius)
+    const p0 = mates[0].smoothedPos.clone();
+    const playerFwd = new THREE.Vector3(0, 0, -1);
+    const playerVel = new THREE.Vector3(0, 0, -24);
+    const playerPos = new THREE.Vector3(p0.x + 1.5, p0.y + 0.85, p0.z + 1.5);
+    mates[1].smoothedPos.set(playerPos.x - 3.1, p0.y, playerPos.z - 0.55);
+
+    const swipeHits = herd.resolvePlayerCollision(playerPos, playerVel, playerFwd, true, -1);
+    expect(swipeHits).toHaveLength(1);
+    expect(swipeHits[0]?.type).toBe('ram');
+    expect(swipeHits[0]?.headbuttSide).toBe(-1);
+    expect(mates[0].knocked).toBe(true);
+    expect(mates[0].puntedByPlayer).toBe(true);
+    // Lateral launch blasts goat violently along -right (-X)
+    expect(mates[0].knockVel.x).toBeLessThan(-15);
+    expect(mates[1].knocked).toBe(false);
+
+    // 2. Pinball punt: place goat 2 so the punted goat passes at torso height (dy = +1.3m above neighbor's hooves)
+    mates[2].smoothedPos.copy(mates[0].smoothedPos).add(new THREE.Vector3(-0.3, -1.3, 0));
+    const earlyEvents = herd.update(0.02, 0.02, false, null, particles);
+    expect(earlyEvents.some((e) => e.type === 'pinball-punt')).toBe(true);
+    expect(mates[2].knocked).toBe(true);
+    expect(mates[2].puntedByPlayer).toBe(true);
+    // Before 0.25s, cliff-punt must NOT fire yet
+    expect(earlyEvents.some((e) => e.type === 'cliff-punt')).toBe(false);
+
+    // 3. Simulate knocked goat 0 flying off the outer (+X) cliff lip past ledge width & >14m below track: cliff-punt fires ONCE
+    let cliffPuntCount = 0;
+    mates[0].smoothedPos.x += 22;
+    mates[0].knockVel.set(18, -24, 0);
+    mates[0].knockTimer = 0.3;
+    for (let i = 0; i < 40; i++) {
+      const evs = herd.update(0.05, 0.5 + i * 0.05, false, null, particles);
+      cliffPuntCount += evs.filter((e) => e.type === 'cliff-punt').length;
+    }
+    // Each goat that went over the edge scores at most once (total events == awarded goats)
+    const awardedGoats = mates.filter((m) => m.cliffPuntAwarded).length;
+    expect(mates[0].cliffPuntAwarded).toBe(true);
+    expect(cliffPuntCount).toBeGreaterThanOrEqual(1);
+    expect(cliffPuntCount).toBe(awardedGoats);
+
+    // Extra ticks after awarded must not emit additional cliff-punts for those goats
+    mates[0].smoothedPos.y -= 30;
+    mates[2].smoothedPos.y -= 30;
+    const afterAward = herd.update(0.05, 3.0, false, null, particles);
+    expect(afterAward.filter((e) => e.type === 'cliff-punt')).toHaveLength(0);
+
+    // 4. Hazard-knocked goats do NOT trigger cliff-punt
+    herd.reset();
+    herd.update(1 / 60, 0, true, null, particles);
+    const hazTarget = mates[3].smoothedPos.clone();
+    herd.applyHazardWave(hazTarget, 2.0, new THREE.Vector3(-1, 0, 0));
+    expect(mates[3].puntedByPlayer).toBe(false);
+    mates[3].knockTimer = 0.5;
+    mates[3].smoothedPos.y -= 40;
+    const hazEvs = herd.update(0.05, 0.6, false, null, particles);
+    expect(hazEvs.filter((e) => e.type === 'cliff-punt')).toHaveLength(0);
   });
 });

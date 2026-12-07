@@ -174,5 +174,21 @@ describe('QuadrupedIK', () => {
     );
     expect(rig.bodyPivot.rotation.y).toBeCloseTo(0.42, 4);
     assertAllJointRotationsFinite(rig);
+
+    // Lateral Side-Swipe pose: whips neck laterally, leans shoulders, rolls head, braces strike-side hoof
+    ik.update(
+      1 / 60,
+      makeSnapshot({
+        grounded: true,
+        speed: 20,
+        headbuttAnim: 0.9,
+        headbuttSide: 1,
+        headbuttSideAnim: 0.9,
+      }),
+    );
+    expect(rig.neckPivot.rotation.y).toBeLessThan(-0.5);
+    expect(rig.bodyPivot.rotation.z).toBeLessThan(-0.2);
+    expect(rig.headPivot.rotation.z).toBeGreaterThan(0.01);
+    assertAllJointRotationsFinite(rig);
   });
 });

@@ -2,13 +2,20 @@ import * as THREE from 'three';
 import { GoatRig } from '../goat/GoatRig';
 import { GAIT_PHASE_OFFSETS, orientFromForwardUp } from '../goat/QuadrupedIK';
 import { GhostRecording, SurfaceType } from '../types';
-import { AlpineCourse, InterpolatedSampleInfo } from '../world/AlpineCourse';
+import { AlpineCourse, InterpolatedSampleInfo, NearestSampleResult } from '../world/AlpineCourse';
 import { PebbleParticles } from '../vfx/PebbleParticles';
 
 export interface HerdCollisionEvent {
   type: 'ram' | 'bump';
+  headbuttSide: -1 | 0 | 1;
   position: THREE.Vector3;
   pushDir: THREE.Vector3;
+  surface: SurfaceType;
+}
+
+export interface HerdPuntEvent {
+  type: 'cliff-punt' | 'pinball-punt';
+  position: THREE.Vector3;
   surface: SurfaceType;
 }
 
@@ -43,14 +50,18 @@ interface HerdMate {
   bumpCooldown: number;
   startleHopTimer: number;
   currentSurface: SurfaceType;
+  puntedByPlayer: boolean;
+  puntOriginY: number;
+  cliffPuntAwarded: boolean;
+  pinballCount: number;
 }
 
 const MAX_LATERAL_OFFSET = 4.6;
 
 /**
  * Populates the mountain with:
- * 1. A lively 28-goat (12 on mobile) physical alpine herd staggered across the descent—solid
- *    hitboxes you can shoulder-bump or BLAST flying off the cliff with a Headbutt Ram!
+ * 1. A lively 64-goat (24 on mobile) physical alpine herd grouped in mixed-speed shoulder-to-shoulder
+ *    packs across the descent—solid hitboxes you can shoulder-bump or BLAST sideways off the cliff!
  * 2. Your translucent cyan Personal Best Trackmania ghost (always intangible).
  */
 export class GhostHerd {
@@ -58,6 +69,8 @@ export class GhostHerd {
   private readonly herd: HerdMate[] = [];
   private readonly progressBuffer: HerdProgressDot[] = [];
   private readonly collisionBuffer: HerdCollisionEvent[] = [];
+  private readonly puntEventBuffer: HerdPuntEvent[] = [];
+  private readonly puntEventPool: HerdPuntEvent[] = [];
   private readonly pbRig: GoatRig;
   private readonly _ray = new THREE.Ray();
   private readonly _down = new THREE.Vector3(0, -1, 0);
@@ -76,17 +89,19 @@ export class GhostHerd {
   };
   private readonly _up = new THREE.Vector3();
   private readonly _fwd = new THREE.Vector3();
+  private readonly _right = new THREE.Vector3();
   private readonly _pos = new THREE.Vector3();
   private readonly _rayOrigin = new THREE.Vector3();
   private readonly _hitCenter = new THREE.Vector3();
   private readonly _diff = new THREE.Vector3();
   private readonly _emitVel = new THREE.Vector3();
+  private _nearestOut?: NearestSampleResult;
 
   constructor(scene: THREE.Scene, course: AlpineCourse, options?: { isMobile?: boolean }) {
     this.course = course;
     const isMobile = options?.isMobile ?? false;
 
-    // Share 12 palette materials across all 28 herd goats (instead of allocating 56 separate materials!)
+    // Share 12 palette materials across all 64 herd goats (instead of allocating 128 separate materials!)
     const coatPalette: ReadonlyArray<readonly [number, number]> = [
       [0xf7f5f0, 0xded9ce],
       [0xeae2d2, 0xd5c8b4],
@@ -115,22 +130,37 @@ export class GhostHerd {
       durationSec: number;
       lat: number;
     }> = [
-      // Immediate start-ridge pack (Gold / Silver pacers right in front of you!)
-      { palIdx: 0, startLeadT: 0.014, durationSec: 32.0, lat: -1.4 },
-      { palIdx: 1, startLeadT: 0.02, durationSec: 34.5, lat: 1.4 },
-      { palIdx: 2, startLeadT: 0.009, durationSec: 37.0, lat: -0.2 },
-      { palIdx: 3, startLeadT: 0.006, durationSec: 40.5, lat: 2.2 },
+      // Immediate start-ridge Pack A (4-wide cohesive wall at ~50s pace)
+      { palIdx: 0, startLeadT: 0.008, durationSec: 49.5, lat: -2.2 },
+      { palIdx: 1, startLeadT: 0.0094, durationSec: 50.0, lat: -0.6 },
+      { palIdx: 2, startLeadT: 0.0108, durationSec: 50.5, lat: 0.9 },
+      { palIdx: 3, startLeadT: 0.012, durationSec: 51.0, lat: 2.3 },
+      // Immediate start-ridge Pack B (4-wide fast pacer wall ahead at ~37s pace)
+      { palIdx: 4, startLeadT: 0.02, durationSec: 36.5, lat: -2.0 },
+      { palIdx: 5, startLeadT: 0.0214, durationSec: 37.0, lat: -0.5 },
+      { palIdx: 0, startLeadT: 0.0228, durationSec: 37.5, lat: 1.0 },
+      { palIdx: 1, startLeadT: 0.024, durationSec: 38.0, lat: 2.4 },
     ];
 
-    // Add staggered alpine herd clusters down Razor Ledge, Granite Rollers, Scree Chute & Snow Bowl
-    const extraCount = isMobile ? 8 : 24;
-    const lanePattern = [-2.6, -1.1, 0.4, 1.9, -1.8, 2.5];
+    // Add tight 2-4 goat cohesive packs down the spire (shared speed per pack, varied speed across packs)
+    const extraCount = isMobile ? 16 : 56;
+    const packSize = isMobile ? 2 : 4;
+    const packCount = Math.ceil(extraCount / packSize);
+    const slotLatOffsets = [-2.3, -0.75, 0.75, 2.3];
+    const speedTiersSec = [36, 52, 70, 92];
     for (let i = 0; i < extraCount; i++) {
-      const frac = (i + 1) / (extraCount + 1);
-      const clusterJitter = ((i % 3) - 1) * 0.006;
-      const startLeadT = THREE.MathUtils.clamp(0.032 + frac * 0.68 + clusterJitter, 0.025, 0.74);
-      const lat = lanePattern[i % lanePattern.length] + ((i % 5) - 2) * 0.25;
-      const durationSec = 35 + (i % 7) * 2.8 + frac * 8;
+      const packIdx = Math.floor(i / packSize);
+      const slotInPack = i % packSize;
+      const packFrac = (packIdx + 0.5) / packCount;
+      const startLeadT = THREE.MathUtils.clamp(
+        0.032 + packFrac * 0.8 + slotInPack * 0.0014,
+        0.03,
+        0.86,
+      );
+      const packCenterLat = ((packIdx % 5) - 2) * 0.35;
+      const lat = THREE.MathUtils.clamp(packCenterLat + slotLatOffsets[slotInPack], -3.2, 3.2);
+      const tierBase = speedTiersSec[packIdx % speedTiersSec.length];
+      const durationSec = tierBase + (slotInPack - 1.5) * 0.45 + packFrac * 5;
       herdSpecs.push({
         palIdx: i % paletteMats.length,
         startLeadT,
@@ -171,8 +201,20 @@ export class GhostHerd {
         bumpCooldown: 0,
         startleHopTimer: 0,
         currentSurface: SurfaceType.Granite,
+        puntedByPlayer: false,
+        puntOriginY: 0,
+        cliffPuntAwarded: false,
+        pinballCount: 0,
       });
       this.progressBuffer.push({ t: sp.startLeadT, x: 0, y: 0, z: 0, knocked: false });
+    }
+
+    for (let i = 0; i < 96; i++) {
+      this.puntEventPool.push({
+        type: 'cliff-punt',
+        position: new THREE.Vector3(),
+        surface: SurfaceType.Granite,
+      });
     }
 
     // Translucent cyan Personal Best ghost (always intangible)
@@ -199,7 +241,26 @@ export class GhostHerd {
       mate.knockVel.set(0, 0, 0);
       mate.bumpCooldown = 0;
       mate.startleHopTimer = 0;
+      mate.puntedByPlayer = false;
+      mate.puntOriginY = 0;
+      mate.cliffPuntAwarded = false;
+      mate.pinballCount = 0;
     }
+    this.puntEventBuffer.length = 0;
+  }
+
+  private pushPuntEvent(
+    type: HerdPuntEvent['type'],
+    pos: THREE.Vector3,
+    surface: SurfaceType,
+  ): void {
+    const idx = this.puntEventBuffer.length;
+    if (idx >= this.puntEventPool.length) return;
+    const ev = this.puntEventPool[idx];
+    ev.type = type;
+    ev.position.copy(pos);
+    ev.surface = surface;
+    this.puntEventBuffer.push(ev);
   }
 
   /** Zero-GC snapshot of all herd goat positions & spline progress for the minimap/elevation profile */
@@ -237,6 +298,9 @@ export class GhostHerd {
 
       mate.knocked = true;
       mate.knockTimer = 0;
+      mate.puntedByPlayer = false;
+      mate.cliffPuntAwarded = false;
+      mate.pinballCount = 0;
       const scatterX = dx === 0 && dz === 0 ? 1 : dx;
       const scatterZ = dz;
       const scatterLen = Math.max(0.01, Math.hypot(scatterX, scatterZ));
@@ -291,13 +355,30 @@ export class GhostHerd {
     playerVel: THREE.Vector3,
     playerFwd: THREE.Vector3,
     isHeadbutting: boolean,
+    headbuttSide: -1 | 0 | 1 = 0,
   ): readonly HerdCollisionEvent[] {
     this.collisionBuffer.length = 0;
-    this._hitCenter.copy(playerPos);
-    if (isHeadbutting) {
-      this._hitCenter.addScaledVector(playerFwd, 0.9);
+    this._right.crossVectors(playerFwd, this._upAxis);
+    if (this._right.lengthSq() < 1e-5) {
+      this._right.set(1, 0, 0);
+    } else {
+      this._right.normalize();
     }
-    const checkRadius = isHeadbutting ? 1.8 : 1.12;
+
+    const activeSide: -1 | 0 | 1 = isHeadbutting ? headbuttSide : 0;
+    this._hitCenter.copy(playerPos);
+    let checkRadius = 1.12;
+    if (isHeadbutting) {
+      if (activeSide !== 0) {
+        this._hitCenter
+          .addScaledVector(this._right, activeSide * 0.95)
+          .addScaledVector(playerFwd, 0.55);
+        checkRadius = 1.85;
+      } else {
+        this._hitCenter.addScaledVector(playerFwd, 0.9);
+        checkRadius = 1.8;
+      }
+    }
     const checkRadiusSq = checkRadius * checkRadius;
 
     for (const mate of this.herd) {
@@ -323,21 +404,42 @@ export class GhostHerd {
       if (isHeadbutting) {
         mate.knocked = true;
         mate.knockTimer = 0;
+        mate.puntedByPlayer = true;
+        mate.puntOriginY = mate.smoothedPos.y;
+        mate.cliffPuntAwarded = false;
+        mate.pinballCount = 0;
+
         const playerSpd = playerVel.length();
-        const launchFwd = Math.max(14, playerSpd * 0.9 + 10);
-        mate.knockVel.set(
-          playerFwd.x * launchFwd - pushDir.x * 11.5,
-          10.5 + Math.min(6, playerSpd * 0.16),
-          playerFwd.z * launchFwd - pushDir.z * 11.5,
-        );
-        mate.knockAngVel.set(
-          (Math.random() - 0.5) * 14,
-          (Math.random() - 0.5) * 14,
-          (Math.random() > 0.5 ? 1 : -1) * (9 + Math.random() * 6),
-        );
+        if (activeSide !== 0) {
+          const sideLaunch = 17.5 + Math.min(8.0, playerSpd * 0.22);
+          const fwdCarry = Math.max(6.0, playerSpd * 0.55);
+          mate.knockVel.set(
+            this._right.x * activeSide * sideLaunch + playerFwd.x * fwdCarry,
+            6.2 + Math.min(3.2, playerSpd * 0.09),
+            this._right.z * activeSide * sideLaunch + playerFwd.z * fwdCarry,
+          );
+          mate.knockAngVel.set(
+            (Math.random() - 0.5) * 6,
+            (Math.random() - 0.5) * 6,
+            -activeSide * (14.5 + Math.random() * 3.0),
+          );
+        } else {
+          const launchFwd = Math.max(14, playerSpd * 0.9 + 10);
+          mate.knockVel.set(
+            playerFwd.x * launchFwd - pushDir.x * 11.5,
+            10.5 + Math.min(6, playerSpd * 0.16),
+            playerFwd.z * launchFwd - pushDir.z * 11.5,
+          );
+          mate.knockAngVel.set(
+            (Math.random() - 0.5) * 14,
+            (Math.random() - 0.5) * 14,
+            (Math.random() > 0.5 ? 1 : -1) * (9 + Math.random() * 6),
+          );
+        }
 
         this.collisionBuffer.push({
           type: 'ram',
+          headbuttSide: activeSide,
           position: new THREE.Vector3(mx, my, mz),
           pushDir,
           surface: mate.currentSurface,
@@ -353,6 +455,7 @@ export class GhostHerd {
         );
         this.collisionBuffer.push({
           type: 'bump',
+          headbuttSide: 0,
           position: new THREE.Vector3(mx, my, mz),
           pushDir,
           surface: mate.currentSurface,
@@ -369,7 +472,8 @@ export class GhostHerd {
     runStarted: boolean,
     pb: GhostRecording | null,
     particles: PebbleParticles,
-  ): void {
+  ): readonly HerdPuntEvent[] {
+    this.puntEventBuffer.length = 0;
     const gapSpan = Math.max(0.001, this.course.gapEndT - this.course.gapStartT);
 
     // 1. Update live physical alpine herd
@@ -386,12 +490,6 @@ export class GhostHerd {
         mate.knockVel.y -= 28.0 * dt;
         mate.smoothedPos.addScaledVector(mate.knockVel, dt);
 
-        if (mate.smoothedPos.y < -260 || mate.knockTimer > 8.0) {
-          mate.culled = true;
-          mate.rig.root.visible = false;
-          continue;
-        }
-
         // Bounce off cliff surface if it hits rock during tumble
         this._rayOrigin.set(mate.smoothedPos.x, mate.smoothedPos.y + 1.4, mate.smoothedPos.z);
         this._ray.set(this._rayOrigin, this._down);
@@ -405,6 +503,53 @@ export class GhostHerd {
             this._emitVel.copy(mate.knockVel).multiplyScalar(0.25);
             particles.emitBurst(hit.point, this._emitVel, mate.currentSurface, 6);
           }
+        }
+
+        // Pinball Punt: mid-air goat-on-goat chain (1.55m horizontal cylinder over full goat body height)
+        if (mate.puntedByPlayer && mate.knockTimer < 1.8) {
+          const pinballHorizSq = 1.55 * 1.55;
+          for (const other of this.herd) {
+            if (other === mate || !other.initialized || other.knocked) continue;
+            const dx = mate.smoothedPos.x - other.smoothedPos.x;
+            const dy = mate.smoothedPos.y - other.smoothedPos.y;
+            const dz = mate.smoothedPos.z - other.smoothedPos.z;
+            if (dx * dx + dz * dz <= pinballHorizSq && dy >= -1.2 && dy <= 2.2) {
+              other.knocked = true;
+              other.knockTimer = 0;
+              other.puntedByPlayer = true;
+              other.puntOriginY = other.smoothedPos.y;
+              other.cliffPuntAwarded = false;
+              other.pinballCount = 0;
+              other.knockVel.copy(mate.knockVel).multiplyScalar(0.78);
+              other.knockVel.y = Math.max(other.knockVel.y, 0) + 4.8;
+              other.knockAngVel.set(
+                (Math.random() - 0.5) * 10,
+                (Math.random() - 0.5) * 10,
+                (Math.random() > 0.5 ? 1 : -1) * (12 + Math.random() * 5),
+              );
+              mate.pinballCount++;
+              this.pushPuntEvent('pinball-punt', other.smoothedPos, other.currentSurface);
+            }
+          }
+        }
+
+        // Cliff Punt: launched off the ledge edge or dropped deep below the track
+        if (mate.puntedByPlayer && !mate.cliffPuntAwarded && mate.knockTimer >= 0.25) {
+          const nearest = this.course.findNearestSample(mate.smoothedPos, this._nearestOut);
+          this._nearestOut = nearest;
+          const offTrackHoriz = Math.sqrt(nearest.horizDistSq) > nearest.sample.width * 0.65 + 3.2;
+          const belowCourse = mate.smoothedPos.y < nearest.sample.position.y - 5.5;
+          const droppedFar = mate.puntOriginY - mate.smoothedPos.y > 14.0 && belowCourse;
+          if ((offTrackHoriz && belowCourse) || droppedFar) {
+            mate.cliffPuntAwarded = true;
+            this.pushPuntEvent('cliff-punt', mate.smoothedPos, mate.currentSurface);
+          }
+        }
+
+        if (mate.smoothedPos.y < -260 || mate.knockTimer > 8.0) {
+          mate.culled = true;
+          mate.rig.root.visible = false;
+          continue;
         }
 
         this._spinEuler.set(
@@ -451,7 +596,7 @@ export class GhostHerd {
 
       const latWave =
         mate.lateralOffset * Math.min(1, info.width / 10) +
-        Math.sin(mate.t * 28 + mate.lateralPhase) * (info.width * 0.13);
+        Math.sin(mate.t * 28 + mate.lateralPhase) * (info.width * 0.09);
 
       this._pos.copy(this._samplePos).addScaledVector(this._sampleRight, latWave);
 
@@ -504,7 +649,10 @@ export class GhostHerd {
       mate.rig.root.position.copy(mate.smoothedPos);
       mate.rig.root.quaternion.copy(mate.smoothedQuat);
 
-      const gallopSpeed = runStarted && mate.t < 0.935 ? 4.4 : 0.35;
+      const gallopSpeed =
+        runStarted && mate.t < 0.935
+          ? THREE.MathUtils.clamp(mate.baseSpeedT * 185, 2.2, 5.2)
+          : 0.35;
       mate.gaitPhase += gallopSpeed * dt;
       this.animateSimpleQuadruped(mate.rig, mate.gaitPhase, airborne);
 
@@ -527,13 +675,13 @@ export class GhostHerd {
     // 2. Update Personal Best translucent ghost
     if (!pb || !runStarted || pb.samples.length < 2) {
       this.pbRig.root.visible = false;
-      return;
+      return this.puntEventBuffer;
     }
 
     const samples = pb.samples;
     if (runTime >= samples[samples.length - 1].t) {
       this.pbRig.root.visible = false;
-      return;
+      return this.puntEventBuffer;
     }
 
     this.pbRig.root.visible = true;
@@ -579,6 +727,7 @@ export class GhostHerd {
 
     const gait = THREE.MathUtils.lerp(a.gait, b.gait, f);
     this.animateSimpleQuadruped(this.pbRig, gait, !a.grounded);
+    return this.puntEventBuffer;
   }
 
   private animateSimpleQuadruped(rig: GoatRig, phase: number, airborne: boolean): void {

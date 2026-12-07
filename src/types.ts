@@ -83,6 +83,8 @@ export interface GoatPhysicsSnapshot {
   airTime: number;
   gaitPhase: number;
   headbuttAnim: number; // 0..1 horn-charge lunge animation
+  headbuttSide: -1 | 0 | 1; // -1 left swipe, 0 forward ram, +1 right swipe
+  headbuttSideAnim: number; // smoothed -1..1 lateral swipe animation factor
   bleatAnim: number; // 0..1 proud skyward bleat animation
   apexBleatReady: boolean;
   flipAngle: number; // accumulated mid-air pitch flip radians (+ frontflip, - backflip)
@@ -166,6 +168,8 @@ export function createEmptySnapshot(): GoatPhysicsSnapshot {
     airTime: 0,
     gaitPhase: 0,
     headbuttAnim: 0,
+    headbuttSide: 0,
+    headbuttSideAnim: 0,
     bleatAnim: 0,
     apexBleatReady: false,
     flipAngle: 0,
