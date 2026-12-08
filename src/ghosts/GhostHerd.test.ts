@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { GhostRecording } from '../types';
 import { PebbleParticles } from '../vfx/PebbleParticles';
 import { AlpineCourse } from '../world/AlpineCourse';
-import { GhostHerd } from './GhostHerd';
+import { GhostHerd, SHOVE_TRICK_POWER_THRESHOLD } from './GhostHerd';
 
 function makeStubParticles(): PebbleParticles {
   return {
@@ -355,5 +355,163 @@ describe('GhostHerd', () => {
     mates[3].smoothedPos.y -= 40;
     const hazEvs = herd.update(0.05, 0.6, false, null, particles);
     expect(hazEvs.filter((e) => e.type === 'cliff-punt')).toHaveLength(0);
+  });
+
+  it('scales passive shoves with impact speed, stays weaker than button punts, recovers, and resets cleanly', () => {
+    const course = new AlpineCourse(new THREE.Scene());
+    const herdLow = new GhostHerd(new THREE.Scene(), course, { isMobile: true });
+    const herdHigh = new GhostHerd(new THREE.Scene(), course, { isMobile: true });
+    const particles = makeStubParticles();
+
+    herdLow.update(1 / 60, 0, true, null, particles);
+    herdHigh.update(1 / 60, 0, true, null, particles);
+
+    type MateView = {
+      smoothedPos: THREE.Vector3;
+      velocity: THREE.Vector3;
+      lateralOffset: number;
+      knocked: boolean;
+      shoveTimer: number;
+      shoveLatVel: number;
+      shoveHopHeight: number;
+      shovedByPlayer: boolean;
+    };
+    const lowMates = (herdLow as unknown as { herd: MateView[] }).herd;
+    const highMates = (herdHigh as unknown as { herd: MateView[] }).herd;
+
+    const initialLowLat = lowMates[0].lateralOffset;
+    const initialHighLat = highMates[0].lateralOffset;
+    const targetLow = lowMates[0].smoothedPos.clone();
+    const targetHigh = highMates[0].smoothedPos.clone();
+    const playerFwd = new THREE.Vector3(0, 0, -1);
+
+    // Low relative impact speed (5 m/s faster than mate) -> weak brush below trick threshold
+    const lowPlayerVel = lowMates[0].velocity.clone().addScaledVector(playerFwd, 5);
+    const lowHits = herdLow.resolvePlayerCollision(
+      new THREE.Vector3(targetLow.x + 0.5, targetLow.y + 0.85, targetLow.z),
+      lowPlayerVel,
+      playerFwd,
+      false,
+    );
+    expect(lowHits).toHaveLength(1);
+    expect(lowHits[0].type).toBe('bump');
+    expect(lowHits[0].impactSpeed).toBeCloseTo(5, 1);
+    expect(lowHits[0].shovePower).toBeLessThan(SHOVE_TRICK_POWER_THRESHOLD);
+
+    // High relative impact speed (32 m/s faster than mate) -> strong shoulder shove, still weaker than side-swipe (17.5+ m/s)
+    const highPlayerVel = highMates[0].velocity.clone().addScaledVector(playerFwd, 32);
+    const highHits = herdHigh.resolvePlayerCollision(
+      new THREE.Vector3(targetHigh.x + 0.5, targetHigh.y + 0.85, targetHigh.z),
+      highPlayerVel,
+      playerFwd,
+      false,
+    );
+    expect(highHits).toHaveLength(1);
+    expect(highHits[0].type).toBe('bump');
+    expect(highHits[0].shovePower).toBeGreaterThanOrEqual(0.8);
+    expect(highMates[0].knocked).toBe(false);
+    expect(highMates[0].shovedByPlayer).toBe(true);
+    expect(Math.abs(highMates[0].shoveLatVel)).toBeLessThanOrEqual(14.1);
+    expect(Math.abs(highMates[0].shoveLatVel)).toBeGreaterThan(
+      Math.abs(lowMates[0].shoveLatVel) * 2,
+    );
+
+    // Step 0.25s and compare visible lateral displacement & hop
+    let cliffPunts = 0;
+    let peakHopY = targetHigh.y;
+    for (let i = 0; i < 5; i++) {
+      herdLow.update(0.05, 0.05 * (i + 1), false, null, particles);
+      const evs = herdHigh.update(0.05, 0.05 * (i + 1), false, null, particles);
+      cliffPunts += evs.filter((e) => e.type === 'cliff-punt').length;
+      if (highMates[0].smoothedPos.y > peakHopY) {
+        peakHopY = highMates[0].smoothedPos.y;
+      }
+    }
+    const lowDelta = Math.abs(lowMates[0].lateralOffset - initialLowLat);
+    const highDelta = Math.abs(highMates[0].lateralOffset - initialHighLat);
+    expect(highDelta).toBeGreaterThan(lowDelta * 2);
+    expect(peakHopY).toBeGreaterThan(targetHigh.y + 0.4);
+    expect(cliffPunts).toBe(0);
+
+    // After ~0.8s total, shove recovers smoothly back to normal running state
+    for (let i = 0; i < 16; i++) {
+      const evs = herdHigh.update(0.05, 0.3 + 0.05 * i, false, null, particles);
+      cliffPunts += evs.filter((e) => e.type === 'cliff-punt').length;
+    }
+    expect(highMates[0].shoveTimer).toBe(0);
+    expect(highMates[0].shovedByPlayer).toBe(false);
+    expect(highMates[0].knocked).toBe(false);
+    expect(cliffPunts).toBe(0);
+
+    // Reset mid-shove clears shove state immediately
+    herdHigh.resolvePlayerCollision(
+      new THREE.Vector3(
+        highMates[0].smoothedPos.x + 0.5,
+        highMates[0].smoothedPos.y + 0.85,
+        highMates[0].smoothedPos.z,
+      ),
+      highPlayerVel,
+      playerFwd,
+      false,
+    );
+    expect(highMates[0].shoveTimer).toBeGreaterThan(0);
+    herdHigh.reset();
+    expect(highMates.every((m) => m.shoveTimer === 0 && !m.shovedByPlayer)).toBe(true);
+  });
+
+  it('triggers domino shove-pinball on strong passive shoves without knocking or firing on gentle brushes', () => {
+    const course = new AlpineCourse(new THREE.Scene());
+    const herd = new GhostHerd(new THREE.Scene(), course, { isMobile: true });
+    const particles = makeStubParticles();
+
+    herd.update(1 / 60, 0, true, null, particles);
+    const mates = (
+      herd as unknown as {
+        herd: Array<{
+          smoothedPos: THREE.Vector3;
+          velocity: THREE.Vector3;
+          knocked: boolean;
+          shoveTimer: number;
+          shoveStrength: number;
+        }>;
+      }
+    ).herd;
+
+    const playerFwd = new THREE.Vector3(0, 0, -1);
+
+    // 1. Gentle brush (5 m/s relative) does NOT trigger shove-pinball even with a close neighbor
+    const p0 = mates[0].smoothedPos.clone();
+    const gentleVel = mates[0].velocity.clone().addScaledVector(playerFwd, 5);
+    const gentleHits = herd.resolvePlayerCollision(
+      new THREE.Vector3(p0.x + 0.5, p0.y + 0.85, p0.z),
+      gentleVel,
+      playerFwd,
+      false,
+    );
+    expect(gentleHits).toHaveLength(1);
+    mates[1].smoothedPos.copy(p0).add(new THREE.Vector3(-0.6, 0, 0));
+    const gentleEvents = herd.update(0.02, 0.02, false, null, particles);
+    expect(gentleEvents.some((e) => e.type === 'shove-pinball')).toBe(false);
+    expect(mates[1].shoveTimer).toBe(0);
+
+    // 2. High-speed passive shove into packmate emits 'shove-pinball' (not 'pinball-punt') and keeps both un-knocked
+    herd.reset();
+    herd.update(1 / 60, 0, true, null, particles);
+    const p0High = mates[0].smoothedPos.clone();
+    const strongVel = mates[0].velocity.clone().addScaledVector(playerFwd, 32);
+    herd.resolvePlayerCollision(
+      new THREE.Vector3(p0High.x + 0.5, p0High.y + 0.85, p0High.z),
+      strongVel,
+      playerFwd,
+      false,
+    );
+    mates[2].smoothedPos.copy(mates[0].smoothedPos).add(new THREE.Vector3(-0.6, 0, 0));
+    const dominoEvents = herd.update(0.02, 0.02, false, null, particles);
+    expect(dominoEvents.some((e) => e.type === 'shove-pinball')).toBe(true);
+    expect(dominoEvents.some((e) => e.type === 'pinball-punt')).toBe(false);
+    expect(mates[0].knocked).toBe(false);
+    expect(mates[2].knocked).toBe(false);
+    expect(mates[2].shoveTimer).toBeGreaterThan(0);
+    expect(mates[2].shoveStrength).toBeGreaterThan(0);
   });
 });

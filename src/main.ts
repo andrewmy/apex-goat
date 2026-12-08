@@ -20,7 +20,7 @@ import { GoatAudio } from './audio/GoatAudio';
 import { PebbleParticles } from './vfx/PebbleParticles';
 import { CarveTrails } from './vfx/CarveTrails';
 import { GhostRecorder } from './ghosts/GhostRecorder';
-import { GhostHerd } from './ghosts/GhostHerd';
+import { GhostHerd, SHOVE_TRICK_POWER_THRESHOLD } from './ghosts/GhostHerd';
 import { Hud, formatTime } from './ui/Hud';
 import { CourseMap } from './ui/CourseMap';
 import { HorizonCompass } from './ui/HorizonCompass';
@@ -1056,11 +1056,41 @@ class ApexGoatGame {
                   this.particles.emitBurst(herdHit.position, this._emitVel, herdHit.surface, 16);
                 }
               } else {
-                this.audio.playHoofClack(herdHit.surface, 0.7);
-                this.goatCam.addShake(0.22);
-                this.input.rumble(0.38, 0.48, 75);
-                this._emitVel.copy(herdHit.pushDir).multiplyScalar(3);
-                this.particles.emitBurst(herdHit.position, this._emitVel, herdHit.surface, 5);
+                const power = herdHit.shovePower;
+                this.audio.playShoveHit(herdHit.surface, power);
+                this.goatCam.addShake(0.14 + power * 0.24);
+                this.input.rumble(
+                  0.22 + power * 0.36,
+                  0.28 + power * 0.36,
+                  Math.round(55 + power * 55),
+                );
+                this._emitVel.copy(herdHit.pushDir).multiplyScalar(-(3 + power * 6));
+                this._emitVel.y += 1.5 + power * 2.5;
+                this.particles.emitBurst(
+                  herdHit.position,
+                  this._emitVel,
+                  herdHit.surface,
+                  Math.round(4 + power * 8),
+                );
+                if (power >= SHOVE_TRICK_POWER_THRESHOLD) {
+                  this.particles.emitBurst(
+                    herdHit.position,
+                    this._emitVel,
+                    herdHit.surface,
+                    2,
+                    0xf4efe4,
+                  );
+                  const shovePts = Math.round((80 + power * 60) / 10) * 10;
+                  const mult = this.scoreTrick('SHOULDER SHOVE', shovePts, false);
+                  this.hud.pushTrickFeed({
+                    key: 'shoulder-shove',
+                    title: 'SHOULDER SHOVE!',
+                    points: shovePts,
+                    mult,
+                    tone: 'trick',
+                    durationMs: 1850,
+                  });
+                }
               }
             }
             if (ramCountThisTick > 1) {
@@ -1197,6 +1227,23 @@ class ApexGoatGame {
             this._emitVel.set(0, 4, 0);
             this.particles.emitBurst(ev.position, this._emitVel, ev.surface, 10, 0xf4efe4);
           }
+        } else if (ev.type === 'shove-pinball') {
+          this.pinballDingChain++;
+          this.pinballDingTimer = 2.2;
+          const mult = this.scoreTrick('DOMINO SHOVE', 150, false);
+          this.audio.playPinballClack(this.pinballDingChain, 0.65);
+          this.goatCam.addShake(0.2);
+          this.input.rumble(0.32, 0.46, 80);
+          this.hud.pushTrickFeed({
+            key: 'domino-shove',
+            title: '⚡ DOMINO SHOVE!',
+            points: 150,
+            mult,
+            tone: 'pinball',
+            durationMs: 2100,
+          });
+          this._emitVel.set(0, 3, 0);
+          this.particles.emitBurst(ev.position, this._emitVel, ev.surface, 6, 0xf4efe4);
         } else {
           this.pinballDingChain++;
           this.pinballDingTimer = 2.2;

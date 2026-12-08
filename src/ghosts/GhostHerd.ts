@@ -11,10 +11,12 @@ export interface HerdCollisionEvent {
   position: THREE.Vector3;
   pushDir: THREE.Vector3;
   surface: SurfaceType;
+  impactSpeed: number;
+  shovePower: number;
 }
 
 export interface HerdPuntEvent {
-  type: 'cliff-punt' | 'pinball-punt';
+  type: 'cliff-punt' | 'pinball-punt' | 'shove-pinball';
   position: THREE.Vector3;
   surface: SurfaceType;
 }
@@ -54,9 +56,24 @@ interface HerdMate {
   puntOriginY: number;
   cliffPuntAwarded: boolean;
   pinballCount: number;
+  // Passive impact-scaled shoulder shove / stumble-skid state (weaker than button punt)
+  velocity: THREE.Vector3;
+  shoveTimer: number;
+  shoveDuration: number;
+  shoveLatVel: number;
+  shoveFwdVel: number;
+  shoveHopHeight: number;
+  shoveRollPeak: number;
+  shoveStrength: number;
+  shovedByPlayer: boolean;
 }
 
 const MAX_LATERAL_OFFSET = 4.6;
+export const SHOVE_TRICK_POWER_THRESHOLD = 0.3;
+const SHOVE_PINBALL_STRENGTH_THRESHOLD = 0.25;
+const SHOVE_SPEED_MIN = 4.0;
+const SHOVE_SPEED_MAX = 28.0;
+const SHOVE_DAMP_RATE = 3.6;
 
 /**
  * Populates the mountain with:
@@ -72,12 +89,16 @@ export class GhostHerd {
   private readonly puntEventBuffer: HerdPuntEvent[] = [];
   private readonly puntEventPool: HerdPuntEvent[] = [];
   private readonly pbRig: GoatRig;
+  private readonly courseLength: number;
   private readonly _ray = new THREE.Ray();
   private readonly _down = new THREE.Vector3(0, -1, 0);
   private readonly _upAxis = new THREE.Vector3(0, 1, 0);
   private readonly _targetQuat = new THREE.Quaternion();
   private readonly _spinQuat = new THREE.Quaternion();
   private readonly _spinEuler = new THREE.Euler();
+  private readonly _shoveTiltEuler = new THREE.Euler();
+  private readonly _shoveTiltQuat = new THREE.Quaternion();
+  private readonly _relVel = new THREE.Vector3();
   private readonly _samplePos = new THREE.Vector3();
   private readonly _sampleTan = new THREE.Vector3();
   private readonly _sampleRight = new THREE.Vector3();
@@ -99,6 +120,11 @@ export class GhostHerd {
 
   constructor(scene: THREE.Scene, course: AlpineCourse, options?: { isMobile?: boolean }) {
     this.course = course;
+    let totalLen = 0;
+    for (let i = 1; i < course.samples.length; i++) {
+      totalLen += course.samples[i - 1].position.distanceTo(course.samples[i].position);
+    }
+    this.courseLength = Math.max(100, totalLen);
     const isMobile = options?.isMobile ?? false;
 
     // Share 12 palette materials across all 64 herd goats (instead of allocating 128 separate materials!)
@@ -205,6 +231,15 @@ export class GhostHerd {
         puntOriginY: 0,
         cliffPuntAwarded: false,
         pinballCount: 0,
+        velocity: new THREE.Vector3(),
+        shoveTimer: 0,
+        shoveDuration: 0,
+        shoveLatVel: 0,
+        shoveFwdVel: 0,
+        shoveHopHeight: 0,
+        shoveRollPeak: 0,
+        shoveStrength: 0,
+        shovedByPlayer: false,
       });
       this.progressBuffer.push({ t: sp.startLeadT, x: 0, y: 0, z: 0, knocked: false });
     }
@@ -245,8 +280,46 @@ export class GhostHerd {
       mate.puntOriginY = 0;
       mate.cliffPuntAwarded = false;
       mate.pinballCount = 0;
+      mate.velocity.set(0, 0, 0);
+      this.clearShoveState(mate);
     }
     this.puntEventBuffer.length = 0;
+  }
+
+  private clearShoveState(mate: HerdMate): void {
+    mate.shoveTimer = 0;
+    mate.shoveDuration = 0;
+    mate.shoveLatVel = 0;
+    mate.shoveFwdVel = 0;
+    mate.shoveHopHeight = 0;
+    mate.shoveRollPeak = 0;
+    mate.shoveStrength = 0;
+    mate.shovedByPlayer = false;
+  }
+
+  private applyShoveToMate(
+    mate: HerdMate,
+    sideSign: -1 | 1,
+    power: number,
+    fwdVel: number,
+    fromPlayer: boolean,
+  ): void {
+    const p = THREE.MathUtils.clamp(power, 0, 1);
+    mate.lateralOffset = THREE.MathUtils.clamp(
+      mate.lateralOffset + sideSign * (0.28 + p * 0.42),
+      -MAX_LATERAL_OFFSET,
+      MAX_LATERAL_OFFSET,
+    );
+    const duration = 0.26 + p * 0.46;
+    mate.shoveTimer = duration;
+    mate.shoveDuration = duration;
+    mate.shoveLatVel = sideSign * (3.6 + p * 10.4);
+    mate.shoveFwdVel = Math.max(0, Math.min(7.0, fwdVel));
+    mate.shoveHopHeight = 0.14 + p * 1.28;
+    // Negative Z roll tilts local +Y toward local +X (right) since orientFromForwardUp maps +Z = -forward
+    mate.shoveRollPeak = -sideSign * (0.18 + p * 0.87);
+    mate.shoveStrength = p;
+    mate.shovedByPlayer = fromPlayer;
   }
 
   private pushPuntEvent(
@@ -301,6 +374,7 @@ export class GhostHerd {
       mate.puntedByPlayer = false;
       mate.cliffPuntAwarded = false;
       mate.pinballCount = 0;
+      this.clearShoveState(mate);
       const scatterX = dx === 0 && dz === 0 ? 1 : dx;
       const scatterZ = dz;
       const scatterLen = Math.max(0.01, Math.hypot(scatterX, scatterZ));
@@ -401,6 +475,9 @@ export class GhostHerd {
         pushDir.normalize();
       }
 
+      this._relVel.copy(playerVel).sub(mate.velocity);
+      const impactSpeed = this._relVel.length();
+
       if (isHeadbutting) {
         mate.knocked = true;
         mate.knockTimer = 0;
@@ -408,6 +485,7 @@ export class GhostHerd {
         mate.puntOriginY = mate.smoothedPos.y;
         mate.cliffPuntAwarded = false;
         mate.pinballCount = 0;
+        this.clearShoveState(mate);
 
         const playerSpd = playerVel.length();
         if (activeSide !== 0) {
@@ -443,22 +521,37 @@ export class GhostHerd {
           position: new THREE.Vector3(mx, my, mz),
           pushDir,
           surface: mate.currentSurface,
+          impactSpeed,
+          shovePower: 0,
         });
       } else {
         mate.bumpCooldown = 0.28;
         const sample = this.course.getSampleAt(mate.t);
-        const sideSign = pushDir.x * sample.right.x + pushDir.z * sample.right.z > 0 ? -1 : 1;
-        mate.lateralOffset = THREE.MathUtils.clamp(
-          mate.lateralOffset + sideSign * 1.1,
-          -MAX_LATERAL_OFFSET,
-          MAX_LATERAL_OFFSET,
+        const sideDot = pushDir.x * sample.right.x + pushDir.z * sample.right.z;
+        const sideSign: -1 | 1 =
+          Math.abs(sideDot) < 0.08
+            ? playerVel.x * sample.right.x + playerVel.z * sample.right.z < -0.5
+              ? -1
+              : 1
+            : sideDot > 0
+              ? -1
+              : 1;
+        const shovePower = THREE.MathUtils.clamp(
+          (impactSpeed - SHOVE_SPEED_MIN) / (SHOVE_SPEED_MAX - SHOVE_SPEED_MIN),
+          0,
+          1,
         );
+        const relFwd = this._relVel.dot(sample.tangent);
+        const shoveFwd = Math.max(0, Math.min(7.0, relFwd * 0.28 * (0.35 + 0.65 * shovePower)));
+        this.applyShoveToMate(mate, sideSign, shovePower, shoveFwd, true);
         this.collisionBuffer.push({
           type: 'bump',
           headbuttSide: 0,
           position: new THREE.Vector3(mx, my, mz),
           pushDir,
           surface: mate.currentSurface,
+          impactSpeed,
+          shovePower,
         });
       }
     }
@@ -520,6 +613,7 @@ export class GhostHerd {
               other.puntOriginY = other.smoothedPos.y;
               other.cliffPuntAwarded = false;
               other.pinballCount = 0;
+              this.clearShoveState(other);
               other.knockVel.copy(mate.knockVel).multiplyScalar(0.78);
               other.knockVel.y = Math.max(other.knockVel.y, 0) + 4.8;
               other.knockAngVel.set(
@@ -573,14 +667,34 @@ export class GhostHerd {
       }
 
       // Skip redundant spline + BVH raycasts on the Start screen once every goat is placed!
-      if (!runStarted && mate.initialized && mate.startleHopTimer <= 0) {
+      const wasShoved = mate.shoveTimer > 0;
+      if (!runStarted && mate.initialized && mate.startleHopTimer <= 0 && !wasShoved) {
         mate.gaitPhase += 0.35 * dt;
         this.animateSimpleQuadruped(mate.rig, mate.gaitPhase, false);
         continue;
       }
 
+      if (mate.shoveTimer > 0) {
+        mate.shoveTimer = Math.max(0, mate.shoveTimer - dt);
+        const damp = Math.exp(-SHOVE_DAMP_RATE * dt);
+        mate.lateralOffset = THREE.MathUtils.clamp(
+          mate.lateralOffset + mate.shoveLatVel * dt,
+          -MAX_LATERAL_OFFSET,
+          MAX_LATERAL_OFFSET,
+        );
+        if (mate.shoveFwdVel > 0 && mate.t < 0.935) {
+          mate.t = Math.min(0.938, mate.t + (mate.shoveFwdVel / this.courseLength) * dt);
+        }
+        mate.shoveLatVel *= damp;
+        mate.shoveFwdVel *= damp;
+        mate.shoveStrength *= damp;
+        if (mate.shoveTimer === 0) {
+          this.clearShoveState(mate);
+        }
+      }
+
+      const chuteMul = mate.t > 0.44 && mate.t < 0.68 ? 1.35 : mate.t > 0.88 ? 0.48 : 1.0;
       if (runStarted && mate.t < 0.935) {
-        const chuteMul = mate.t > 0.44 && mate.t < 0.68 ? 1.35 : mate.t > 0.88 ? 0.48 : 1.0;
         mate.t = Math.min(0.938, mate.t + mate.baseSpeedT * chuteMul * dt);
       }
 
@@ -593,6 +707,10 @@ export class GhostHerd {
         this._sampleInfo,
       );
       mate.currentSurface = info.surface;
+      const worldSpeed =
+        (runStarted && mate.t < 0.935 ? mate.baseSpeedT * chuteMul * this.courseLength : 0) +
+        mate.shoveFwdVel;
+      mate.velocity.copy(this._sampleTan).multiplyScalar(worldSpeed);
 
       const latWave =
         mate.lateralOffset * Math.min(1, info.width / 10) +
@@ -624,6 +742,15 @@ export class GhostHerd {
         airborne = true;
       }
 
+      if (mate.shoveTimer > 0 && mate.shoveDuration > 0) {
+        const shoveFrac = 1 - mate.shoveTimer / mate.shoveDuration;
+        const hopArc = Math.sin(Math.pow(shoveFrac, 0.78) * Math.PI);
+        this._pos.y += hopArc * mate.shoveHopHeight;
+        if (hopArc > 0.18 && mate.shoveHopHeight >= 0.25) {
+          airborne = true;
+        }
+      }
+
       this._fwd.copy(this._sampleTan).projectOnPlane(this._up);
       if (this._fwd.lengthSq() > 1e-6) {
         this._fwd.normalize();
@@ -632,14 +759,26 @@ export class GhostHerd {
       }
       orientFromForwardUp(this._fwd, this._up, this._targetQuat);
 
+      if (mate.shoveTimer > 0 && mate.shoveDuration > 0) {
+        const shoveFrac = 1 - mate.shoveTimer / mate.shoveDuration;
+        const tiltEnv = Math.sin(Math.pow(shoveFrac, 0.7) * Math.PI);
+        this._shoveTiltEuler.set(
+          0.14 * Math.abs(mate.shoveRollPeak) * tiltEnv,
+          mate.shoveRollPeak * 0.4 * tiltEnv,
+          mate.shoveRollPeak * tiltEnv,
+        );
+        this._shoveTiltQuat.setFromEuler(this._shoveTiltEuler);
+        this._targetQuat.multiply(this._shoveTiltQuat);
+      }
+
       if (!mate.initialized) {
         mate.smoothedPos.copy(this._pos);
         mate.smoothedQuat.copy(this._targetQuat);
         mate.initialized = true;
       } else {
-        const posLerp = Math.min(1, dt * 18);
-        const yLerp = Math.min(1, dt * 12);
-        const rotLerp = Math.min(1, dt * 9);
+        const posLerp = Math.min(1, dt * (mate.shoveTimer > 0 ? 28 : 18));
+        const yLerp = Math.min(1, dt * (mate.shoveTimer > 0 ? 22 : 12));
+        const rotLerp = Math.min(1, dt * (mate.shoveTimer > 0 ? 18 : 9));
         mate.smoothedPos.x += (this._pos.x - mate.smoothedPos.x) * posLerp;
         mate.smoothedPos.z += (this._pos.z - mate.smoothedPos.z) * posLerp;
         mate.smoothedPos.y += (this._pos.y - mate.smoothedPos.y) * yLerp;
@@ -649,6 +788,51 @@ export class GhostHerd {
       mate.rig.root.position.copy(mate.smoothedPos);
       mate.rig.root.quaternion.copy(mate.smoothedQuat);
 
+      // Domino Shove: strongly shoved herd goat bowls sideways into packmates!
+      if (
+        mate.shovedByPlayer &&
+        mate.shoveTimer > 0 &&
+        mate.shoveStrength >= SHOVE_PINBALL_STRENGTH_THRESHOLD
+      ) {
+        const shoveHorizSq = 1.55 * 1.55;
+        for (const other of this.herd) {
+          if (
+            other === mate ||
+            !other.initialized ||
+            other.knocked ||
+            other.shoveTimer > 0 ||
+            other.bumpCooldown > 0
+          ) {
+            continue;
+          }
+          const dx = mate.smoothedPos.x - other.smoothedPos.x;
+          const dy = mate.smoothedPos.y - other.smoothedPos.y;
+          const dz = mate.smoothedPos.z - other.smoothedPos.z;
+          if (dx * dx + dz * dz <= shoveHorizSq && dy >= -1.2 && dy <= 2.0) {
+            const transferStrength = mate.shoveStrength * 0.72;
+            const shoveSign: -1 | 1 =
+              Math.abs(mate.shoveLatVel) > 0.1
+                ? mate.shoveLatVel > 0
+                  ? 1
+                  : -1
+                : mate.shoveRollPeak < 0
+                  ? 1
+                  : -1;
+            this.applyShoveToMate(
+              other,
+              shoveSign,
+              transferStrength,
+              mate.shoveFwdVel * 0.72,
+              true,
+            );
+            other.bumpCooldown = 0.28;
+            mate.shoveLatVel *= 0.55;
+            mate.shoveStrength *= 0.55;
+            this.pushPuntEvent('shove-pinball', other.smoothedPos, other.currentSurface);
+          }
+        }
+      }
+
       const gallopSpeed =
         runStarted && mate.t < 0.935
           ? THREE.MathUtils.clamp(mate.baseSpeedT * 185, 2.2, 5.2)
@@ -656,7 +840,16 @@ export class GhostHerd {
       mate.gaitPhase += gallopSpeed * dt;
       this.animateSimpleQuadruped(mate.rig, mate.gaitPhase, airborne);
 
-      if (runStarted && !airborne && mate.t < 0.92) {
+      if (mate.shoveTimer > 0 && mate.shoveStrength >= SHOVE_PINBALL_STRENGTH_THRESHOLD) {
+        mate.particleTimer += dt;
+        if (mate.particleTimer >= 0.09) {
+          mate.particleTimer = 0;
+          const skidDir = Math.abs(mate.shoveLatVel) > 0.1 ? -Math.sign(mate.shoveLatVel) : 0;
+          this._emitVel.copy(this._sampleRight).multiplyScalar(skidDir * 3);
+          this._emitVel.y += 2.2;
+          particles.emitBurst(mate.smoothedPos, this._emitVel, info.surface, 2);
+        }
+      } else if (runStarted && !airborne && mate.t < 0.92) {
         mate.particleTimer += dt;
         const interval = info.surface === SurfaceType.Scree ? 0.1 : 0.24;
         if (mate.particleTimer >= interval) {

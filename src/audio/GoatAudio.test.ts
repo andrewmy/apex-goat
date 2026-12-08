@@ -121,6 +121,7 @@ describe('GoatAudio', () => {
     audio.playCliffPuntBleat();
     audio.playPinballClack(1);
     audio.playPinballClack(4);
+    audio.playShoveHit(SurfaceType.Granite, 0.8);
     audio.playSpinWhoosh(0.8, false);
     audio.playSpinWhoosh(0.7, true);
     expect(counts.osc).toBe(0);
@@ -151,6 +152,24 @@ describe('GoatAudio', () => {
     audio.playPinballClack(1);
     audio.playPinballClack(4);
     expect(counts.osc).toBe(oscBeforePinball + 6); // 3 tones per pinball clack + rising ding
+
+    // Scaled pinball clack for domino shove spawns 3 tones at reduced intensity, 0 when intensity=0
+    const oscBeforeScaledPinball = counts.osc;
+    audio.playPinballClack(2, 0.65);
+    expect(counts.osc).toBe(oscBeforeScaledPinball + 3);
+    audio.playPinballClack(1, 0);
+    expect(counts.osc).toBe(oscBeforeScaledPinball + 3);
+
+    // Passive shove audio: low power plays hoof clack only; high power adds thud + light startled bleat
+    const oscBeforeShove = counts.osc;
+    const srcBeforeShove = counts.bufferSrc;
+    audio.playShoveHit(SurfaceType.Granite, 0.1);
+    expect(counts.osc).toBe(oscBeforeShove);
+    expect(counts.bufferSrc).toBe(srcBeforeShove + 1);
+    audio.playShoveHit(SurfaceType.Granite, 0.8);
+    expect(counts.osc).toBeGreaterThan(oscBeforeShove);
+    expect(counts.bufferSrc).toBeGreaterThan(srcBeforeShove + 1);
+
     audio.playHazardRoar(4, true);
     audio.playShutter();
     expect(counts.osc).toBeGreaterThan(0);
@@ -186,6 +205,9 @@ describe('GoatAudio', () => {
     audio.unlock();
     expect(() => audio.playHoofClack(SurfaceType.Granite, 0)).not.toThrow();
     expect(() => audio.playBleat(0, 0)).not.toThrow();
+    expect(() => audio.playShoveHit(SurfaceType.Granite, -1)).not.toThrow();
+    expect(() => audio.playShoveHit(SurfaceType.Granite, Number.NaN)).not.toThrow();
+    expect(() => audio.playPinballClack(1, Number.NaN)).not.toThrow();
     expect(() => audio.updateContinuous(createEmptySnapshot())).not.toThrow();
     audio.dispose();
 

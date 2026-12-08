@@ -724,20 +724,22 @@ export class GoatAudio {
   }
 
   /** Crisp double-clack horn crunch + subtle rising pinball ding when punted goats bowl through packs */
-  public playPinballClack(chainStep = 1): void {
+  public playPinballClack(chainStep = 1, intensity = 1.0): void {
     if (!this.canPlay()) return;
+    const scale = Number.isFinite(intensity) ? Math.max(0, Math.min(1, intensity)) : 1.0;
+    if (scale <= 0.02) return;
     this.playNoiseBurst({
       filterType: 'bandpass',
       freq: 1850,
       q: 3.2,
-      gain: 0.24,
+      gain: 0.24 * scale,
       duration: 0.055,
     });
     this.playNoiseBurst({
       filterType: 'bandpass',
       freq: 2350,
       q: 3.0,
-      gain: 0.2,
+      gain: 0.2 * scale,
       duration: 0.055,
       delay: 0.065,
     });
@@ -745,7 +747,7 @@ export class GoatAudio {
       type: 'triangle',
       startFreq: 280,
       endFreq: 130,
-      gain: 0.16,
+      gain: 0.16 * scale,
       duration: 0.12,
     });
     const notes = GoatAudio.PINBALL_DING_NOTES;
@@ -755,15 +757,40 @@ export class GoatAudio {
       type: 'sine',
       startFreq: dingNote,
       endFreq: dingNote * 1.015,
-      gain: 0.13,
+      gain: 0.13 * scale,
       duration: 0.24,
     });
     this.playTone({
       type: 'triangle',
       startFreq: dingNote * 2,
-      gain: 0.045,
+      gain: 0.045 * scale,
       duration: 0.12,
     });
+  }
+
+  /** Speed-scaled passive shoulder-shove thud + light startled bleat (distinctly softer than Headbutt Ram) */
+  public playShoveHit(surface: SurfaceType, power: number): void {
+    if (!this.canPlay()) return;
+    const p = Number.isFinite(power) ? Math.max(0, Math.min(1, power)) : 0;
+    this.playHoofClack(surface, 0.55 + p * 0.35);
+    if (p <= 0.15) return;
+    this.playTone({
+      type: 'sine',
+      startFreq: 130 + p * 25,
+      endFreq: 54,
+      gain: 0.11 + p * 0.15,
+      duration: 0.11 + p * 0.03,
+    });
+    this.playNoiseBurst({
+      filterType: 'bandpass',
+      freq: 950 + p * 450,
+      q: 1.9,
+      gain: 0.09 + p * 0.13,
+      duration: 0.055,
+    });
+    if (p >= 0.45) {
+      this.playBleat(1.32 + Math.random() * 0.18, 0.28 + p * 0.24, 0.03);
+    }
   }
 
   /** Speed-scaled air-whoosh cue when whipping through mid-air spin/flip half-turns */
